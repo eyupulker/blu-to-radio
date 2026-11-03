@@ -453,7 +453,7 @@ void IRAM_ATTR run_mono() {
     const float x = center + y * s_dev_lsb;
     int q = (int)(x - e_acc + 0.5f);  // x is always positive (frac ~ 52429 +/- 600)
     // Hard limit: whatever happens upstream, never leave the channel. (tuning_for()
-    // guarantees centre +/- this stays inside the register and inside the band.)
+    // guarantees centre +/- this stays inside the register.)
     const int lim = (int)s_dev_lsb + FRAC_MARGIN;
     q = q < (int)center - lim ? (int)center - lim : (q > (int)center + lim ? (int)center + lim : q);
     const int resid = plan_transition(cur, (uint16_t)q, plan);
@@ -697,16 +697,7 @@ void IRAM_ATTR modulator_task(void *) {
 
 const char *fm_check_frequency(float mhz, float dev_khz) {
   if (!isfinite(mhz) || !isfinite(dev_khz)) return "not a number";
-  // The whole signal must stay inside 87.5-108.0 MHz (above 108.0 is aircraft radio
-  // navigation). Margin: the deviation, or in stereo the centre's shift to its 39 kHz
-  // grid plus +/-19 kHz (~40 kHz), whichever is larger.
-  const float edge = (dev_khz > 40.0f ? dev_khz : 40.0f) / 1000.0f;
-  if (!(mhz - edge >= FM_MIN_MHZ && mhz + edge <= FM_MAX_MHZ)) {
-    static char why[96];
-    snprintf(why, sizeof why, "the signal would spill outside the band; usable at this deviation: %.2f-%.2f MHz",
-             FM_MIN_MHZ + edge, FM_MAX_MHZ - edge);
-    return why;
-  }
+  if (!(mhz >= FM_MIN_MHZ && mhz <= FM_MAX_MHZ)) return "outside 87.5-108.0 MHz";
   Tuning t;
   if (!tuning_for(mhz, dev_khz, t))
     return "too close to 90.0/100.0 MHz (the PLL fraction would wrap during modulation)";

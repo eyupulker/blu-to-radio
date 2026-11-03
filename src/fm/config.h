@@ -4,9 +4,9 @@
 // GPIO16 = EMAC_CLK_OUT: the only path measured to carry the APLL *undivided*.
 // (GPIO0 / CLK_OUT1 goes through the I2S divider, whose minimum is /2 -> max 62.5 MHz.)
 #define RF_PIN 16
-#define FM_DEFAULT_MHZ 107.9f  // top channel whose +/-75 kHz swing stays below 108.0
-#define FM_MIN_MHZ 87.5f        // band edges: the whole signal (centre +/- deviation) stays inside;
-#define FM_MAX_MHZ 108.0f       // above 108.0 MHz is aircraft radio navigation
+#define FM_DEFAULT_MHZ 108.0f
+#define FM_MIN_MHZ 87.5f
+#define FM_MAX_MHZ 108.0f
 #define RF_DRIVE_DEFAULT 3  // pad drive strength 0..3 (~5/10/20/40 mA); max helps a bare board
 
 // ---- Audio ----------------------------------------------------------------

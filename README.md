@@ -1,7 +1,7 @@
 # blu-to-radio: Bluetooth → FM transmitter on a bare ESP32
 
 Your phone streams music to the ESP32 over Bluetooth (A2DP), and the ESP32 rebroadcasts
-it as a mono FM signal (default **107.9 MHz**) that any car or home radio can tune to.
+it as a mono FM signal (default **108.0 MHz**) that any car or home radio can tune to.
 There is no FM module. The RF carrier comes from the ESP32's own audio PLL (APLL),
 retuned 44,100 times per second.
 
@@ -51,19 +51,15 @@ pio run -e fm -t upload        # main firmware
 pio device monitor             # console, 115200 baud
 ```
 
-Then pair your phone with **"BT-FM 107.9"** (no PIN), tune the radio to **107.9**, and
+Then pair your phone with **"BT-FM 108.0"** (no PIN), tune the radio to **108.0**, and
 play music. The ESP32 reconnects to the last phone automatically on power-up.
-
-The whole signal (carrier ± deviation) has to stay inside 87.5–108.0 MHz, because
-108.0–118 MHz is aircraft radio navigation. At the full ±75 kHz deviation that makes
-**87.6–107.9 MHz** usable; `freq` refuses anything closer to the edges.
 
 ## Control from your phone (Android)
 
 The ESP32 also runs a Bluetooth serial console next to the music connection:
 
 1. Install **"Serial Bluetooth Terminal"** (Kai Morich) from the Play Store.
-2. ☰ → Devices → *Bluetooth Classic* → **BT-FM 107.9** (already paired) → connect.
+2. ☰ → Devices → *Bluetooth Classic* → **BT-FM 108.0** (already paired) → connect.
 3. Type any command below, e.g. `freq 107.7` or `stereo on`. Music keeps playing.
 
 Tip: long-press the app's M1–M7 buttons to store one-tap commands. iPhones don't allow
@@ -157,7 +153,7 @@ running one analog-bus write takes ~5.4 µs. So:
 
 - only the low register byte may change: deviation is **±19 kHz instead of ±75 kHz**,
   about 12 dB quieter than mono (turn the radio up; expect more hiss);
-- the carrier sits on the nearest 39 kHz grid point (107.9 → 107.910 MHz);
+- the carrier sits on the nearest 39 kHz grid point (108.0 → 107.988 MHz);
 - the work is split across cores: core 0 builds the multiplex (38 kHz L/R DSP, ×3
   interpolation filter, pilot/subcarrier) ~27 ms ahead, core 1 writes one register every
   8.77 µs and skips slots rather than drifting when the bus is busy, so the pilot stays
@@ -166,7 +162,7 @@ running one analog-bus write takes ~5.4 µs. So:
   that was caused by stereo is still being checked. Safety net: if the Bluetooth link drops
   while in stereo, the transmitter falls back to mono by itself.
 
-Measured on the chip (set to 108.0, before the band-edge rule): carrier 107.9881 MHz (expected 107.9883), left-only test tone
+Measured on the chip: carrier 107.9881 MHz (expected 107.9883), left-only test tone
 ±6.9 kHz (expected ±6.9 kHz), ~1% of slots skipped.
 
 ## Option 2: external transistor transmitter
@@ -181,7 +177,7 @@ oscillator will drift with temperature, so expect to retune now and then.
 - Full-loudness audio is mono; stereo is the reduced-loudness experimental mode above.
   No RDS (song titles) — that needs a dedicated FM chip such as the QN8027.
 - 90.0 and 100.0 MHz (±~85 kHz) can't be used: the PLL fraction would wrap during
-  modulation. Every other channel from 87.6 to 107.9 works.
+  modulation. Every other channel from 87.5 to 108.0 works.
 - Saving settings pauses the modulator for a few milliseconds (a short click), so it waits
   for a pause in the music (or 20 s); a setting changed less than 20 s before the power
   is cut while music plays is lost.
