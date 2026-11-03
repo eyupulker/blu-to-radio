@@ -31,6 +31,7 @@
 #include "driver/dac.h"
 #include "dsp.h"
 #include "rds.h"
+#include "tuning.h"
 #include "driver/gpio.h"
 #include "driver/periph_ctrl.h"
 #include "soc/emac_ext_struct.h"
@@ -167,13 +168,11 @@ Tuning g_tun;
 uint16_t g_reg;  // value currently in DSDM1:DSDM0
 
 bool tuning_for(float mhz, float dev_khz, Tuning &t) {
-  double mul = (double)mhz * 1e6 * 4.0 / XTAL_HZ;  // 4 + sdm2 + frac/65536
-  int whole = (int)floor(mul);
-  long frac = lround((mul - whole) * 65536.0);
-  if (frac == 65536) {
-    frac = 0;
-    whole++;
-  }
+  // 4 + sdm2 + frac/65536, nudged (<= a few kHz) off fractions whose synthesizer beat
+  // would buzz in the audio band (see tuning.h; 108.0 MHz buzzed at 610 Hz).
+  const tuning::Carrier c = tuning::carrier_for(mhz);
+  const int whole = c.whole;
+  const long frac = c.frac;
   int dev = (int)ceil(dev_khz * 1000.0 / LSB_HZ) + FRAC_MARGIN;
   if (whole - 4 < 0 || whole - 4 > 63 || frac < dev || frac > 65535 - dev) return false;
   t.sdm2 = whole - 4;

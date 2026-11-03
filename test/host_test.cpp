@@ -8,6 +8,7 @@
 #include "../src/fm/button.h"
 #include "../src/fm/dsp.h"
 #include "../src/fm/rds.h"
+#include "../src/fm/tuning.h"
 
 #include <random>
 #include <string>
@@ -436,7 +437,43 @@ static void test_button() {
         "presses 0.8 s apart are two singles");
 }
 
+// ---- carrier fraction --------------------------------------------------------
+static void test_tuning() {
+  printf("carrier fraction (synthesizer beats)\n");
+  // What the car radio played on 2026-11-03: 108.0 MHz used F = 52429, which beats
+  // against 4/5 at 1 x 610.35 Hz (plus harmonics).
+  int q = 0;
+  const int m = tuning::lowest_beat(52429, 128, &q);
+  CHECK(m == 1 && q == 5, "F=52429 should beat at 1 x 610 Hz against q=5 (got %d x, q=%d)", m, q);
+
+  const tuning::Carrier c = tuning::carrier_for(108.0);
+  CHECK(tuning::beat_free(c.frac, 33, 128), "108.0 MHz still beats at %.0f Hz",
+        tuning::lowest_beat(c.frac, 128) * tuning::kBeatHz);
+  const double off108 = (c.whole + c.frac / 65536.0 - 10.8) * 10e6;  // 10 MHz per multiplier unit
+
+  int bad = 0, n = 0;
+  double worst = 0, worst_mhz = 0;
+  for (int i = 875; i <= 1080; i++) {
+    const double mhz = i / 10.0, mul = mhz * 0.1;
+    const double f0 = (mul - floor(mul)) * 65536.0;
+    if (f0 < 600 || f0 > 65536 - 600) continue;  // next to 90.0/100.0: refused anyway (wrap)
+    const tuning::Carrier t = tuning::carrier_for(mhz);
+    const double off = (t.whole + t.frac / 65536.0 - mul) * 10e6;
+    n++;
+    if (!tuning::beat_free(t.frac, 33, 128)) {
+      bad++;
+      printf("  %.1f MHz still beats at %.0f Hz\n", mhz, tuning::lowest_beat(t.frac, 128) * tuning::kBeatHz);
+    }
+    if (fabs(off) > fabs(worst)) worst = off, worst_mhz = mhz;
+  }
+  CHECK(bad == 0, "%d of %d channels still beat in the audio band", bad, n);
+  CHECK(fabs(worst) < 4000, "carrier moved %.0f Hz at %.1f MHz", worst, worst_mhz);
+  printf("  108.0 MHz moves %+.0f Hz; largest move in the band %+.0f Hz (%.1f MHz), %d channels\n", off108, worst,
+         worst_mhz, n);
+}
+
 int main() {
+  test_tuning();
   test_rsqrt();
   test_interpolation();
   test_agc();

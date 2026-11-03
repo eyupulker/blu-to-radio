@@ -190,6 +190,16 @@ the console run on core 0.
   cymbals and "s" sounds reach the limit first. The treble limiter first takes back only
   that boost, as broadcast processors do; the whole signal is turned down only if it is
   still too loud. `hf off` restores the plain whole-signal limiter for comparison.
+- **Synthesizer buzz (fixed).** The APLL is a fractional-N synthesizer (16-bit fraction,
+  40 MHz clock). When the fraction is close to a simple ratio p/q, its internal pattern
+  slowly drifts against that ratio and repeats at a *beat* that is a multiple of
+  40 MHz / 65536 = 610.35 Hz. The radio plays it as a buzz with a full row of harmonics.
+  Exactly 108.0 MHz was the worst case: the fraction 52429 is 1/327680 away from 4/5,
+  so it buzzed at 610 Hz. A car recording on 2026-11-03 measured 610.38 Hz with
+  harmonics up to 19.5 kHz, about 5 dB above the hiss. The carrier now moves by up to
+  2.6 kHz to the nearest fraction whose beats are all above 20 kHz. 108.0 MHz goes
+  on air at 108.0013 MHz, which a radio can't tell apart from 108.0 (its own tuning is
+  coarser than that). The laptop tests check every channel.
 
 The DSP blocks and the button logic have laptop-side tests: `tools/host_test.sh`.
 
