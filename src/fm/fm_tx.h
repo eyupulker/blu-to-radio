@@ -1,0 +1,62 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+struct FmStats {
+  float carrier_mhz;      // centre frequency actually on air (stereo may shift it a little)
+  bool stereo;
+  uint32_t skips;         // stereo: update slots skipped to keep the pilot phase-locked
+  uint32_t mpx_underruns; // stereo: slots the core-0 producer hadn't computed in time
+  uint32_t src_rate;
+  uint32_t fill;          // samples waiting in the ring buffer
+  float trim_ppm;         // resampler correction for BT-vs-ESP32 clock drift
+  uint32_t underruns;     // ring ran dry while playing
+  uint32_t overflows;     // samples dropped because the ring was full
+  uint64_t samples_in;
+  uint64_t samples_out;
+  float peak;             // input peak since last read (1.0 = full scale)
+  float min_gain;         // smallest limiter gain since last read
+  uint32_t crossings;     // byte-boundary crossings (3-write transitions) since last read
+  uint32_t residuals;     // crossings that could not be fully cancelled since last read
+  uint32_t late;          // timing resyncs (modulator fell >10 samples behind)
+  float work_avg_us;      // modulator work per sample (budget: 22.7 us at 44.1 kHz)
+  float work_max_us;
+  float lag_max_us;       // worst lateness of a sample's register writes (timing jitter)
+  uint32_t late5, late20; // samples written >5 us / >20 us late since last read
+  float wsec_max_us;      // longest register-write section (1-3 writes, ~3.3 us each)
+  bool playing;
+};
+
+// Configure the APLL + clock output pin (unmodulated carrier starts here).
+void fm_begin(float mhz, float dev_khz, float gain, int drive, bool stereo);
+// Start the modulator on core 1. Call last in setup(): it busy-loops at high
+// priority, so a caller running on core 1 never gets the CPU back.
+void fm_run();
+
+// Returns false (and keeps the old frequency) if mhz is out of band or unusable.
+bool fm_set_frequency(float mhz);
+float fm_frequency_mhz();  // as set
+float fm_on_air_mhz();     // centre actually transmitted (stereo rounds to a 39 kHz grid)
+
+// Experimental FM stereo (pilot + 38 kHz subcarrier). Deviation drops to +/-19 kHz.
+void fm_set_stereo(bool on);
+bool fm_stereo();
+float fm_deviation_khz();  // max deviation in the current mode
+// Why a frequency is unusable, or nullptr if it is fine.
+const char *fm_check_frequency(float mhz, float dev_khz);
+
+void fm_set_deviation_khz(float khz);
+void fm_set_gain(float gain);
+void fm_set_drive(int drive);
+// hz <= 0 turns the tone off. While a tone is on, Bluetooth audio is muted.
+void fm_set_tone(float hz, float level);
+bool fm_tone_on();
+
+// Producer side (Bluetooth task): interleaved stereo int16.
+void fm_push_audio(const int16_t *lr, size_t frames);
+void fm_set_source_rate(uint32_t hz);
+
+FmStats fm_read_stats();
+
+// Diagnostic: average (and worst) time of one analog-bus register write, in us.
+float fm_measure_bus_write_us(int count, float *max_us);  // also resets the "since last read" fields
