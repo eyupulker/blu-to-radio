@@ -20,7 +20,7 @@ chips either lack the APLL clock output or lack Bluetooth Classic.
 | **GPIO16** (often labelled RX2) | 220 Ω series resistor → π filter → antenna |
 | GND | filter ground |
 | GPIO25 | *(optional)* audio for the transistor-transmitter option |
-| BOOT button | 1 press: play/pause · 2 presses: next track · 3 presses: previous track · hold 1 s (LED starts blinking): 1 kHz test tone · hold 3 s (LED flickers): stereo/mono |
+| BOOT button | 1 press: play/pause · 2 presses: next track · 3 presses: previous track · 4 presses: RDS on/off · hold 1 s (LED starts blinking): 1 kHz test tone · hold 3 s (LED flickers): stereo/mono |
 | LED (GPIO2) | solid = phone connected, blinking = test tone |
 
 **Low-pass filter.** This one is needed for real use. The pin outputs a square wave, so

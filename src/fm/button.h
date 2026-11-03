@@ -2,9 +2,9 @@
 #include <stdint.h>
 
 // BOOT-button gestures. Call update() every few ms with the button state; it returns
-// a gesture once it is complete: 1-3 short presses after a 0.4 s pause, holds on
+// a gesture once it is complete: 1-4 short presses after a 0.4 s pause, holds on
 // release (so a 1 s hold and a 3 s hold can't be confused).
-enum class Gesture : uint8_t { None, Single, Double, Triple, Hold, LongHold };
+enum class Gesture : uint8_t { None, Single, Double, Triple, Quad, Hold, LongHold };
 
 struct ButtonDecoder {
   static constexpr uint32_t kDebounceMs = 30;   // shorter presses are contact bounce
@@ -45,7 +45,7 @@ struct ButtonDecoder {
     if (!down && presses && now - t_up >= kGapMs) {
       const uint8_t n = presses;
       presses = 0;
-      return n == 1 ? Gesture::Single : (n == 2 ? Gesture::Double : Gesture::Triple);
+      return n == 1 ? Gesture::Single : n == 2 ? Gesture::Double : n == 3 ? Gesture::Triple : Gesture::Quad;
     }
     return Gesture::None;
   }

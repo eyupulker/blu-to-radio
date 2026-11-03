@@ -341,7 +341,7 @@ static void print_help(Print &out) {
       "  rf                  on-chip check: carrier frequency + modulation depth\n"
       "  demod               measure the deviation of whatever is on air (<50 Hz content)\n"
       "  crash               details of the last recorded crash, if any\n"
-      "BOOT button: 1 press play/pause, 2 next track, 3 previous,\n"
+      "BOOT button: 1 press play/pause, 2 next track, 3 previous, 4 RDS on/off,\n"
       "             hold 1 s (LED blinks) test tone, hold 3 s (LED flickers) stereo/mono");
 }
 
@@ -630,6 +630,10 @@ static void on_gesture(Gesture g) {
         Serial.println("[button] play");
         a2dp.play();
       }
+      break;
+    case Gesture::Quad:
+      Serial.print("[button] RDS ");
+      set_rds_saved(!g_set.rds, Serial);
       break;
     case Gesture::Hold:
       fm_set_tone(fm_tone_on() ? 0 : 1000, 0.5f);

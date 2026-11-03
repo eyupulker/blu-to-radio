@@ -423,6 +423,8 @@ static void test_button() {
   CHECK(run_button(two, 2, g) == 1 && g[0] == Gesture::Double, "double press");
   const uint32_t three[][2] = {{100, 200}, {350, 450}, {600, 700}};
   CHECK(run_button(three, 3, g) == 1 && g[0] == Gesture::Triple, "triple press");
+  const uint32_t four[][2] = {{100, 200}, {350, 450}, {600, 700}, {850, 950}};
+  CHECK(run_button(four, 4, g) == 1 && g[0] == Gesture::Quad, "four presses");
   const uint32_t hold[][2] = {{100, 1700}};
   CHECK(run_button(hold, 1, g) == 1 && g[0] == Gesture::Hold, "1.6 s hold");
   const uint32_t lhold[][2] = {{100, 3500}};
