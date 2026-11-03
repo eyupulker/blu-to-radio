@@ -30,6 +30,7 @@
 #include "config.h"
 #include "driver/dac.h"
 #include "dsp.h"
+#include "rds.h"
 #include "driver/gpio.h"
 #include "driver/periph_ctrl.h"
 #include "soc/emac_ext_struct.h"
@@ -119,6 +120,7 @@ volatile float s_dev_lsb = MAX_DEV_KHZ_DEFAULT * 1000.0 / LSB_HZ;
 volatile float s_tone_hz = 0;
 volatile float s_tone_level = 0;
 volatile bool s_stereo = false;
+volatile bool s_rds = false;  // RDS also needs the 114 kHz engine
 volatile bool s_agc_on = true;
 volatile bool s_hf_on = true;
 
@@ -142,6 +144,19 @@ volatile bool st_playing;
 volatile uint16_t st_on_air_frac;  // centre fraction actually on air (stereo shifts it)
 
 portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// RDS content, handed from the console/Bluetooth tasks to the multiplex producer.
+struct RdsConfig {
+  char ps[8];
+  uint8_t ps_n;
+  char rt[64];
+  uint8_t rt_n;
+  uint16_t pi;
+};
+RdsConfig s_rds_cfg = {{'B', 'T', '-', 'F', 'M'}, 5, {}, 0, 0x3BF0};
+std::atomic<uint32_t> s_rds_ver{1};
+portMUX_TYPE s_rds_mux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t st_rds_groups;
 
 // core-1 private
 Tuning g_tun;
@@ -184,7 +199,9 @@ inline void IRAM_ATTR dac_write(uint8_t v) {
   SET_PERI_REG_BITS(RTC_IO_PAD_DAC1_REG, RTC_IO_PDAC1_DAC_V, v, RTC_IO_PDAC1_DAC_S);
 }
 
-inline bool IRAM_ATTR should_leave(bool stereo) { return s_retune || s_stereo != stereo; }
+// The 114 kHz engine runs for stereo, RDS or both; plain mono uses the 44.1 kHz one.
+inline bool IRAM_ATTR fast_mode() { return s_stereo || s_rds; }
+inline bool IRAM_ATTR should_leave(bool fast) { return s_retune || fast_mode() != fast; }
 
 inline void IRAM_ATTR note_timing(int32_t lag, uint32_t work, uint32_t cpu_mhz) {
   if (work > st_work_max) st_work_max = work;
@@ -477,7 +494,10 @@ void IRAM_ATTR run_mono() {
   }
 }
 
-// ======================= STEREO =======================
+// ======================= STEREO / RDS (114 kHz) =======================
+// Multiplex: audio + (stereo) 19 kHz pilot and 38 kHz L-R subcarrier + (RDS) 57 kHz
+// data subcarrier, each taking a share of the +/-19 kHz deviation.
+//
 // Split across both cores so the 6.6 us update slots stay on time:
 //   core 0 (producer): Bluetooth audio -> 38 kHz L/R DSP -> x4 interpolation ->
 //                      multiplex, written as fractional register values into s_mpx.
@@ -509,15 +529,33 @@ struct StereoDsp {
 
   bool active = false;  // false = nothing to send: hold the carrier still (no bus writes)
 
-  StereoDsp() { emph.init(ST_AUDIO, PREEMPH_US, LIMIT_THRESHOLD); }
+  rds::Encoder rds;
+  uint32_t rds_ver = 0;
+
+  StereoDsp() {
+    emph.init(ST_AUDIO, PREEMPH_US, LIMIT_THRESHOLD);
+    rds.init();
+  }
+
+  void apply_rds_config() {
+    RdsConfig c;
+    portENTER_CRITICAL(&s_rds_mux);
+    c = s_rds_cfg;
+    rds_ver = s_rds_ver.load(std::memory_order_relaxed);
+    portEXIT_CRITICAL(&s_rds_mux);
+    rds.pi = c.pi;
+    rds.set_ps(c.ps, c.ps_n);
+    rds.set_rt(c.rt, c.rt_n);
+  }
 
   void audio_frame() {
     float l = 0, r = 0;
     const float tone_hz = s_tone_hz;
-    if (tone_hz > 0) {  // stereo test tone: LEFT channel only (checks separation by ear)
+    if (tone_hz > 0) {  // test tone; in stereo LEFT channel only (checks separation by ear)
       tone_phase += 6.28318531f * tone_hz / ST_AUDIO;
       if (tone_phase > 6.28318531f) tone_phase -= 6.28318531f;
       l = s_tone_level * sinf(tone_phase);
+      if (!s_stereo) r = l;
       rdr.drain();
       active = true;
     } else {
@@ -556,11 +594,26 @@ struct StereoDsp {
     const float *hmw = &hm[hpos], *hsw = &hs[hpos];
     float m = 0;
     for (int j = 0; j < ST_PHASE_TAPS; j++) m += ST_FIR[ST_UP * j + p] * hmw[j];
-    float mpx = 0.9f * m + 0.1f * PILOT[p6];
-    if (p != 0) {  // the 38 kHz subcarrier is zero on every third slot
-      float s = 0;
-      for (int j = 0; j < ST_PHASE_TAPS; j++) s += ST_FIR[ST_UP * j + p] * hsw[j];
-      mpx += 0.9f * s * SUB38[p];
+    const bool stereo = s_stereo, use_rds = s_rds;
+    const float pilot_share = stereo ? 0.1f : 0.0f, rds_share = use_rds ? 0.1f : 0.0f;
+    const float audio = 1.0f - pilot_share - rds_share;
+    float mpx = audio * m;
+    if (stereo) {
+      mpx += pilot_share * PILOT[p6];
+      if (p != 0) {  // the 38 kHz subcarrier is zero on every third slot
+        float s = 0;
+        for (int j = 0; j < ST_PHASE_TAPS; j++) s += ST_FIR[ST_UP * j + p] * hsw[j];
+        mpx += audio * s * SUB38[p];
+      }
+    }
+    if (use_rds && active) {  // (no audio = bare carrier, see below: no RDS either)
+      if (rds_ver != s_rds_ver.load(std::memory_order_relaxed)) apply_rds_config();
+      rds.stereo = stereo;
+      // 57 kHz at 114 kHz updates is (-1)^n: 90 degrees from the pilot's third harmonic
+      // (which is zero on every slot), the "quadrature" phase the standard allows.
+      const float d = rds.next();
+      mpx += rds_share * ((p6 & 1) ? -d : d);
+      st_rds_groups = rds.groups_sent;
     }
     p3 = p3 == 2 ? 0 : p3 + 1;
     p6 = p6 == 5 ? 0 : p6 + 1;
@@ -577,7 +630,7 @@ void stereo_producer_task(void *) {
   StereoDsp *dsp = nullptr;
   uint32_t k = 0;
   for (;;) {
-    if (!s_stereo) {
+    if (!fast_mode()) {
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
@@ -686,7 +739,7 @@ void IRAM_ATTR modulator_task(void *) {
       g_reg = g_tun.frac;
       s_retune = false;
     }
-    if (s_stereo)
+    if (fast_mode())
       run_stereo();
     else
       run_mono();
@@ -783,7 +836,55 @@ void fm_set_stereo(bool on) {
 
 bool fm_stereo() { return s_stereo; }
 
-float fm_deviation_khz() { return s_stereo ? ST_DEV_LSB * LSB_HZ / 1000.0 : s_dev_lsb * LSB_HZ / 1000.0; }
+float fm_deviation_khz() { return fast_mode() ? ST_DEV_LSB * LSB_HZ / 1000.0 : s_dev_lsb * LSB_HZ / 1000.0; }
+
+float fm_audio_share() { return fast_mode() ? 1.0f - (s_stereo ? 0.1f : 0.0f) - (s_rds ? 0.1f : 0.0f) : 1.0f; }
+
+void fm_set_rds(bool on) {
+  s_rds = on;
+  delay(20);  // let the modulator switch loops before anyone measures
+}
+
+bool fm_rds() { return s_rds; }
+
+void fm_rds_set_ps(const char *utf8) {
+  char b[8];
+  const size_t n = rds::to_rds_text(utf8, b, sizeof b);
+  portENTER_CRITICAL(&s_rds_mux);
+  memcpy(s_rds_cfg.ps, b, n);
+  s_rds_cfg.ps_n = n;
+  s_rds_ver++;
+  portEXIT_CRITICAL(&s_rds_mux);
+}
+
+void fm_rds_set_text(const char *utf8) {
+  char b[64];
+  const size_t n = rds::to_rds_text(utf8, b, sizeof b);
+  portENTER_CRITICAL(&s_rds_mux);
+  if (n != s_rds_cfg.rt_n || memcmp(b, s_rds_cfg.rt, n) != 0) {
+    memcpy(s_rds_cfg.rt, b, n);
+    s_rds_cfg.rt_n = n;
+    s_rds_ver++;
+  }
+  portEXIT_CRITICAL(&s_rds_mux);
+}
+
+void fm_rds_set_pi(uint16_t pi) {
+  portENTER_CRITICAL(&s_rds_mux);
+  s_rds_cfg.pi = pi;
+  s_rds_ver++;
+  portEXIT_CRITICAL(&s_rds_mux);
+}
+
+void fm_rds_get(char *ps, char *text, uint16_t *pi) {
+  portENTER_CRITICAL(&s_rds_mux);
+  memcpy(ps, s_rds_cfg.ps, s_rds_cfg.ps_n);
+  ps[s_rds_cfg.ps_n] = 0;
+  memcpy(text, s_rds_cfg.rt, s_rds_cfg.rt_n);
+  text[s_rds_cfg.rt_n] = 0;
+  *pi = s_rds_cfg.pi;
+  portEXIT_CRITICAL(&s_rds_mux);
+}
 
 void fm_set_deviation_khz(float khz) {
   if (!isfinite(khz)) khz = MAX_DEV_KHZ_DEFAULT;
@@ -839,6 +940,9 @@ FmStats fm_read_stats() {
   FmStats s;
   s.carrier_mhz = fm_on_air_mhz();
   s.stereo = s_stereo;
+  s.rds = s_rds;
+  s.fast = fast_mode();
+  s.rds_groups = st_rds_groups;
   s.src_rate = s_src_rate.load();
   s.fill = st_fill;
   s.trim_ppm = st_trim * 1e6f;

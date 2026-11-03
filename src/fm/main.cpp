@@ -44,6 +44,9 @@ struct Settings {
   bool vol_fixed;  // ignore the phone's volume slider (full level; the radio's knob sets loudness)
   bool agc;        // automatic level control
   bool hf;         // treble (pre-emphasis) limiter
+  bool rds;        // RDS station name + song title (uses the quieter 114 kHz engine)
+  String ps;       // RDS station name, up to 8 characters
+  uint16_t pi;     // RDS programme identification code
 } g_set;
 
 // ---- settings in flash ---------------------------------------------------------
@@ -61,6 +64,9 @@ static void save_settings() {
   prefs.putBool("volfixed", g_set.vol_fixed);
   prefs.putBool("agc", g_set.agc);
   prefs.putBool("hf", g_set.hf);
+  prefs.putBool("rds", g_set.rds);
+  prefs.putString("ps", g_set.ps);
+  prefs.putUShort("pi", g_set.pi);
   g_save_due = false;
 }
 static void request_save() {
@@ -87,6 +93,9 @@ static void load_settings() {
   g_set.vol_fixed = load_bool("volfixed", true);
   g_set.agc = load_bool("agc", true);
   g_set.hf = load_bool("hf", true);
+  g_set.rds = load_bool("rds", false);
+  g_set.ps = prefs.isKey("ps") ? prefs.getString("ps") : String("BT-FM");
+  g_set.pi = prefs.isKey("pi") ? prefs.getUShort("pi", 0x3BF0) : 0x3BF0;
   if (fm_check_frequency(g_set.mhz, g_set.dev_khz)) g_set.mhz = FM_DEFAULT_MHZ;
 }
 
@@ -224,23 +233,88 @@ static void on_audio(const uint8_t *data, uint32_t len) {
   if (!g_vol_fixed) fm_push_audio((const int16_t *)data, len / 4);
 }
 static void on_rate(uint16_t rate) { fm_set_source_rate(rate); }
-static volatile bool g_stereo_fallback = false;  // set from the BT task, handled by the console
+static volatile bool g_link_lost = false;  // set from the BT task, handled by the console
 static void on_conn(esp_a2d_connection_state_t state, void *) {
+  const bool was_connected = g_connected;
   g_connected = (state == ESP_A2D_CONNECTION_STATE_CONNECTED);
-  // Safety net: stereo keeps the shared analog bus busy, which may upset Bluetooth.
-  // If the link drops while in stereo, go back to mono so the phone can reconnect.
-  if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED && fm_stereo()) g_stereo_fallback = true;
+  // Safety net: the 114 kHz engine keeps the shared analog bus busy, which may upset
+  // Bluetooth. If a working link drops in stereo/RDS mode, run mono until music plays
+  // again. (Failed reconnect attempts to an absent phone also report "disconnected";
+  // those must not count.)
+  if (was_connected && state == ESP_A2D_CONNECTION_STATE_DISCONNECTED && (fm_stereo() || fm_rds()))
+    g_link_lost = true;
   Serial.printf("[bt] %s\n", a2dp.to_str(state));
+}
+
+// Song title and artist from the phone (AVRCP), for the RDS RadioText. Title and
+// artist arrive as separate callbacks; the console builds the text once they settle.
+static portMUX_TYPE g_meta_mux = portMUX_INITIALIZER_UNLOCKED;
+static char g_title[100], g_artist[100];
+static volatile uint32_t g_meta_ms = 0;  // when metadata last changed (0 = nothing new)
+static void on_metadata(uint8_t id, const uint8_t *text) {
+  char *dst = id == ESP_AVRC_MD_ATTR_TITLE ? g_title : (id == ESP_AVRC_MD_ATTR_ARTIST ? g_artist : nullptr);
+  if (!dst) return;
+  portENTER_CRITICAL(&g_meta_mux);
+  strlcpy(dst, (const char *)text, sizeof g_title);
+  portEXIT_CRITICAL(&g_meta_mux);
+  g_meta_ms = millis() | 1;
+}
+static String g_rt_manual;  // 'rds text ...' overrides the song title until cleared
+
+static void update_radiotext() {
+  if (g_rt_manual.length()) {
+    fm_rds_set_text(g_rt_manual.c_str());
+    return;
+  }
+  char title[100], artist[100], text[204];
+  portENTER_CRITICAL(&g_meta_mux);
+  memcpy(title, g_title, sizeof title);
+  memcpy(artist, g_artist, sizeof artist);
+  portEXIT_CRITICAL(&g_meta_mux);
+  if (artist[0] && title[0])
+    snprintf(text, sizeof text, "%s - %s", artist, title);
+  else
+    snprintf(text, sizeof text, "%s", title[0] ? title : artist);
+  fm_rds_set_text(text);
 }
 
 static void bt_name(char *buf, size_t size, float mhz) { snprintf(buf, size, "%s %.1f", BT_NAME_PREFIX, mhz); }
 
+static bool g_fast_suspended = false;  // stereo/RDS paused after a lost link (not saved)
+
+static const char *mode_name() {
+  return fm_stereo() ? (fm_rds() ? "STEREO + RDS" : "STEREO") : (fm_rds() ? "mono + RDS" : "mono");
+}
+
+static void print_mode(Print &out) {
+  out.printf("%s: on air %.3f MHz, +/-%.0f kHz deviation\n", mode_name(), fm_on_air_mhz(), fm_deviation_khz());
+}
+
 static void set_stereo_saved(bool on, Print &out) {
+  g_fast_suspended = false;
+  fm_set_rds(g_set.rds);
   fm_set_stereo(on);
   g_set.stereo = on;
   save_settings();  // the mode switch interrupts the signal anyway
-  out.printf("%s: on air %.3f MHz, +/-%.0f kHz deviation\n", on ? "STEREO (experimental)" : "mono",
-             fm_on_air_mhz(), fm_deviation_khz());
+  print_mode(out);
+}
+
+static void set_rds_saved(bool on, Print &out) {
+  g_fast_suspended = false;
+  fm_set_stereo(g_set.stereo);
+  fm_set_rds(on);
+  g_set.rds = on;
+  save_settings();
+  print_mode(out);
+}
+
+static void print_rds(Print &out) {
+  char ps[9], text[65];
+  uint16_t pi;
+  fm_rds_get(ps, text, &pi);
+  out.printf("RDS %s%s: name \"%s\", PI %04X, text \"%s\"%s\n", g_set.rds ? "on" : "off",
+             g_fast_suspended && g_set.rds ? " (paused until music plays)" : "", ps, pi, text,
+             g_rt_manual.length() ? " (fixed with 'rds text')" : "");
 }
 
 // ---- console ---------------------------------------------------------------
@@ -250,6 +324,11 @@ static void print_help(Print &out) {
       "  status | s          transmitter / Bluetooth / buffer status\n"
       "  freq <MHz>          set carrier, e.g. 'freq 107.9' (saved)\n"
       "  stereo on|off       experimental FM stereo (quieter: +/-19 kHz) or mono (saved)\n"
+      "  rds on|off          station name + song title on the radio's display (saved);\n"
+      "                      like stereo it needs the quieter +/-19 kHz mode\n"
+      "  rds name <text>     RDS station name, up to 8 characters (saved)\n"
+      "  rds text [<text>]   fixed RDS text instead of the song title; no text = song titles\n"
+      "  rds pi <hex>        RDS programme code, e.g. 'rds pi 3BF0' (saved)\n"
       "  volume fixed|phone  fixed: ignore the phone's volume slider, set loudness on the radio\n"
       "                      (less hiss; default). phone: follow the slider (saved)\n"
       "  agc on|off          automatic level control: lifts quiet tracks up to +12 dB (saved)\n"
@@ -276,9 +355,8 @@ static void print_status(Print &out) {
   const float secs = last_ms ? (now - last_ms) / 1000.0f : 1;
   last_out = s.samples_out;
   last_ms = now;
-  out.printf("FM %.3f MHz %s, deviation %.0f kHz, gain %.2f, drive %d%s\n", s.carrier_mhz,
-             s.stereo ? "STEREO (experimental)" : "mono", fm_deviation_khz(), g_set.gain, g_set.drive,
-             fm_tone_on() ? "  [TEST TONE]" : "");
+  out.printf("FM %.3f MHz %s, deviation %.0f kHz, gain %.2f, drive %d%s\n", s.carrier_mhz, mode_name(),
+             fm_deviation_khz(), g_set.gain, g_set.drive, fm_tone_on() ? "  [TEST TONE]" : "");
   out.printf("bluetooth: %s, %s, source %u Hz; phone volume slider %s (BT volume %d/127)\n",
              g_connected ? "connected" : "waiting for a phone", s.playing ? "streaming" : "idle", s.src_rate,
              g_set.vol_fixed ? "ignored" : "followed", a2dp.get_volume());
@@ -295,12 +373,14 @@ static void print_status(Print &out) {
              s.work_avg_us, s.work_max_us, 1e6f / (s.stereo ? 114000 : MOD_RATE_HZ), s.lag_max_us);
   out.printf("late writes >5us %.0f/s, >20us %.1f/s (compensated), write section max %.1f us\n", s.late5 / secs,
              s.late20 / secs, s.wsec_max_us);
-  if (s.stereo)
+  if (s.fast) out.printf("%u RDS groups sent; ", s.rds_groups);
+  if (s.fast)
     out.printf("stereo slots skipped %.0f/s (to stay phase-locked), producer underruns %.0f/s, resyncs %u\n",
                s.skips / secs, s.mpx_underruns / secs, s.late);
   else
     out.printf("byte crossings %.0f/s (uncancelled %.0f/s), resyncs %u\n", s.crossings / secs, s.residuals / secs,
                s.late);
+  print_rds(out);
   print_restarts(out);
 }
 
@@ -318,9 +398,9 @@ static void rf_check(Print &out) {
   const int n = rf_measure_windows(w, 150, 4000, nominal);
   std::sort(w, w + n);
   const float lo = w[n * 2 / 100], hi = w[n * 98 / 100];
-  // mono: 80% of full deviation. stereo: the tone is left-only, so the 4 ms windows see
-  // only M = L/2, scaled by the 90% audio share of the multiplex.
-  const float expect = fm_stereo() ? 0.9f * 0.4f * fm_deviation_khz() : 0.8f * fm_deviation_khz();
+  // 80% of full deviation, times the audio's share of the multiplex in stereo/RDS mode.
+  // In stereo the tone is left-only, so the 4 ms windows see only M = L/2.
+  const float expect = fm_audio_share() * (fm_stereo() ? 0.4f : 0.8f) * fm_deviation_khz();
   out.printf("10 Hz test tone: deviation %+.1f / %+.1f kHz (expected +/-%.1f kHz)\n", hi / 1e3, lo / 1e3, expect);
   const bool ok = fabs(carrier - nominal) < 5e3 && fabsf(hi / 1e3f - expect) < 0.1f * expect &&
                   fabsf(-lo / 1e3f - expect) < 0.1f * expect;
@@ -365,6 +445,8 @@ static bool parse_switch(const char *arg, const char *on_word, const char *off_w
 static void handle_line(char *line, Print &out) {
   char *cmd = strtok(line, " \t");
   char *arg = strtok(nullptr, " \t");
+  char *rest = strtok(nullptr, "");  // everything after the second word
+  while (rest && (*rest == ' ' || *rest == '\t')) rest++;
   if (!cmd) return;
   String c(cmd);
   c.toLowerCase();
@@ -468,6 +550,36 @@ static void handle_line(char *line, Print &out) {
       set_stereo_saved(on, out);
       if (on) out.println("(about 12 dB quieter than mono: turn the radio up; check its STEREO light)");
     }
+  } else if (c == "rds") {
+    String a = arg ? String(arg) : String("");
+    a.toLowerCase();
+    if (a == "on" || a == "off") {
+      set_rds_saved(a == "on", out);
+      if (a == "on") out.println("(like stereo: about 12 dB quieter than mono, turn the radio up)");
+    } else if ((a == "name" || a == "ps") && rest && *rest) {
+      g_set.ps = String(rest).substring(0, 24);  // UTF-8; cut to 8 characters when sent
+      fm_rds_set_ps(g_set.ps.c_str());
+      request_save();
+      print_rds(out);
+    } else if (a == "text" || a == "rt") {
+      g_rt_manual = rest ? String(rest) : String("");
+      update_radiotext();
+      print_rds(out);
+    } else if (a == "pi") {
+      char *end = nullptr;
+      const long v = rest && *rest ? strtol(rest, &end, 16) : -1;
+      if (v < 0 || v > 0xFFFF || (end && *end)) {
+        out.println("usage: rds pi <hex>, e.g. 'rds pi 3BF0'");
+      } else {
+        g_set.pi = (uint16_t)v;
+        fm_rds_set_pi(g_set.pi);
+        request_save();
+        print_rds(out);
+      }
+    } else {
+      print_rds(out);
+      out.println("use: rds on|off, rds name <text>, rds text [<text>], rds pi <hex>");
+    }
   } else if (c == "bus") {
     float worst = 0;
     const float avg = fm_measure_bus_write_us(500, &worst);
@@ -538,7 +650,7 @@ static void console_task(void *) {
   char line[64];
   size_t len = 0;
   ButtonDecoder btn;
-  uint32_t blink_ms = 0, reconnect_at = 0;
+  uint32_t blink_ms = 0, reconnect_at = 0, playing_since = 0;
   for (;;) {
     while (Serial.available()) {
       const int ch = Serial.read();
@@ -561,11 +673,34 @@ static void console_task(void *) {
       handle_line(pl, spp_out());
       spp_out().flush();
     }
-    if (g_stereo_fallback) {
-      g_stereo_fallback = false;
-      Serial.println("[bt] link lost while in stereo -> switching back to mono, reconnecting");
-      set_stereo_saved(false, Serial);
+    if (g_link_lost) {
+      g_link_lost = false;
+      Serial.println("[bt] link lost in stereo/RDS mode -> mono until music plays again; reconnecting");
+      fm_set_stereo(false);
+      fm_set_rds(false);
+      g_fast_suspended = true;
       reconnect_at = millis() + 1500;
+    }
+    if (g_fast_suspended && fm_playing()) {  // music again for 2 s: back to the saved mode
+      if (!playing_since) playing_since = millis() | 1;
+      if (millis() - playing_since > 2000) {
+        g_fast_suspended = false;
+        fm_set_stereo(g_set.stereo);
+        fm_set_rds(g_set.rds);
+        Serial.print("[bt] music is playing again -> ");
+        print_mode(Serial);
+      }
+    } else {
+      playing_since = 0;
+    }
+    // new song title: wait until title and artist have both arrived
+    if (g_meta_ms && millis() - g_meta_ms > 300) {
+      g_meta_ms = 0;
+      update_radiotext();
+      char ps[9], text[65];
+      uint16_t pi;
+      fm_rds_get(ps, text, &pi);
+      Serial.printf("[rds] text \"%s\"\n", text);
     }
     if (reconnect_at && (int32_t)(millis() - reconnect_at) >= 0) {  // phone dropped us; call it back
       reconnect_at = 0;
@@ -621,6 +756,8 @@ void setup() {
   g_vol_fixed = g_set.vol_fixed;
   fm_set_agc(g_set.agc);
   fm_set_hf_limiter(g_set.hf);
+  fm_rds_set_ps(g_set.ps.c_str());
+  fm_rds_set_pi(g_set.pi);
 
   char name[32];
   bt_name(name, sizeof name, g_set.mhz);
@@ -628,11 +765,14 @@ void setup() {
   a2dp.set_raw_stream_reader(on_raw_audio);
   a2dp.set_sample_rate_callback(on_rate);
   a2dp.set_on_connection_state_changed(on_conn);
+  a2dp.set_avrc_metadata_attribute_mask(ESP_AVRC_MD_ATTR_TITLE | ESP_AVRC_MD_ATTR_ARTIST);
+  a2dp.set_avrc_metadata_callback(on_metadata);
   a2dp.set_task_core(0);  // core 1 belongs to the FM modulator
   a2dp.start(name, true);  // true = reconnect to the last phone automatically
   spp_console_begin("BT-FM console");  // phone control over Bluetooth serial
 
   fm_begin(g_set.mhz, g_set.dev_khz, g_set.gain, g_set.drive, g_set.stereo);  // carrier is on
+  fm_set_rds(g_set.rds);
   g_rf_ready = true;
 
   Serial.printf("\nBT-FM ready: Bluetooth name \"%s\", carrier %.1f MHz on GPIO%d. Type 'help'.\n", name,

@@ -4,7 +4,10 @@
 
 struct FmStats {
   float carrier_mhz;      // centre frequency actually on air (stereo may shift it a little)
-  bool stereo;
+  bool stereo;            // pilot + L-R subcarrier on
+  bool rds;               // RDS subcarrier on
+  bool fast;              // 114 kHz engine (stereo and/or RDS): +/-19 kHz deviation
+  uint32_t rds_groups;    // RDS groups sent since the engine started
   uint32_t skips;         // stereo: update slots skipped to keep the pilot phase-locked
   uint32_t mpx_underruns; // stereo: slots the core-0 producer hadn't computed in time
   uint32_t src_rate;
@@ -44,6 +47,17 @@ float fm_on_air_mhz();     // centre actually transmitted (stereo rounds to a 39
 void fm_set_stereo(bool on);
 bool fm_stereo();
 float fm_deviation_khz();  // max deviation in the current mode
+float fm_audio_share();    // fraction of that deviation the audio gets (pilot/RDS take the rest)
+
+// RDS: station name (PS) and RadioText (e.g. the song title) on the 57 kHz subcarrier.
+// Needs the 114 kHz engine, so like stereo it limits the deviation to +/-19 kHz.
+// Text is UTF-8; Turkish and other accented letters are sent as plain letters.
+void fm_set_rds(bool on);
+bool fm_rds();
+void fm_rds_set_ps(const char *utf8);    // up to 8 characters
+void fm_rds_set_text(const char *utf8);  // up to 64 characters; "" = no RadioText
+void fm_rds_set_pi(uint16_t pi);
+void fm_rds_get(char ps[9], char text[65], uint16_t *pi);  // what is being sent
 // Why a frequency is unusable, or nullptr if it is fine.
 const char *fm_check_frequency(float mhz, float dev_khz);
 
