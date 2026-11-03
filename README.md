@@ -72,6 +72,10 @@ classic Bluetooth serial, so this is Android-only. USB serial (115200 baud) stil
 | `status` | frequency, Bluetooth state, buffer, levels, modulator timing, restart history |
 | `freq 107.7` | change frequency (saved; the Bluetooth name follows) |
 | `stereo on` / `stereo off` | **experimental** FM stereo, or mono (saved) — see below |
+| `rds on` / `rds off` | **experimental** RDS: station name + song title on the radio's display (saved) — see below |
+| `rds name Radyo 1` | RDS station name, up to 8 characters (saved) |
+| `rds text Merhaba` | fixed RDS text instead of the song title; `rds text` alone goes back to song titles |
+| `rds pi 3BF0` | RDS programme code in hex (saved) |
 | `volume fixed` / `volume phone` | fixed (default): ignore the phone's volume slider and always send full level; set the loudness with the radio's knob. Less hiss than turning the phone down. |
 | `agc on` / `agc off` | automatic level control (default on): lifts quiet tracks and podcasts by up to +12 dB, never turns loud music down |
 | `hf on` / `hf off` | treble limiter (default on): a loud cymbal or "s" no longer turns the whole mix down — see below |
@@ -83,6 +87,7 @@ classic Bluetooth serial, so this is Android-only. USB serial (115200 baud) stil
 | `demod` | measures deviation of what is on air (content below ~50 Hz) |
 | `bus` | diagnostic: time of one analog-bus register write |
 | `crash` | details of the last recorded crash (task, program counter, backtrace) |
+| `btscan on\|off` | diagnostic: Bluetooth pairing/connection scanning (see "Bluetooth stalls") |
 
 `tools/serial_cmd.py status rf` sends commands without resetting the board.
 
@@ -102,6 +107,16 @@ it plays (a flash write pauses the transmitter for a few ms, which is an audible
 - **Watchdogs.** If the transmitter stops producing samples for 3 s, the board restarts
   and reports "transmitter stalled"; if the console task hangs for 8 s, the task
   watchdog restarts it. Either way the phone reconnects automatically.
+- **Ticks.** `status` counts "resyncs": moments when the transmitter was held up for more
+  than ~0.2 ms, each a possible faint tick. The number in brackets counts only those
+  during music.
+
+**Bluetooth stalls.** While no phone is connected, the ESP32 keeps listening for
+pairing and connection requests (page and inquiry scans). Measured on this board, that
+holds the shared analog bus for ~0.4–0.6 ms about every 2 s, and the frequency can't
+change meanwhile (`btscan off` makes it go away). A connected phone switches the
+scanning off, so this mostly matters for the test tone with no phone around; a
+~0.5 ms hold every ~10 s remains even with scanning off.
 
 ## How it works (and what was measured on this chip)
 
@@ -159,11 +174,42 @@ running one analog-bus write takes ~5.4 µs. So:
   8.77 µs and skips slots rather than drifting when the bus is busy, so the pilot stays
   phase-locked;
 - the bus is ~60% busy, and Bluetooth dropped during tests at 152 kHz and 114 kHz; whether
-  that was caused by stereo is still being checked. Safety net: if the Bluetooth link drops
-  while in stereo, the transmitter falls back to mono by itself.
+  that was caused by stereo is still being checked. Safety net: if a working Bluetooth
+  link drops while in stereo/RDS mode, the transmitter runs mono until music plays again
+  (for 2 s), then returns to the saved mode. (Earlier builds also reacted to failed
+  reconnect attempts to an absent phone, and saved mono — so stereo kept switching off.)
 
 Measured on the chip: carrier 107.9881 MHz (expected 107.9883), left-only test tone
 ±6.9 kHz (expected ±6.9 kHz), ~1% of slots skipped.
+
+## Experimental RDS (`rds on`)
+
+RDS sends the station name ("BT-FM", or `rds name ...`) and RadioText — the phone's
+current "Artist - Title" — on a 57 kHz subcarrier, so a car radio shows them on its
+display. Turkish letters are sent as plain letters (ş→s, ğ→g, ı→i, ...), because the
+RDS character table differs from Unicode and plain letters show on every radio.
+
+How it fits on this chip: 57 kHz is exactly half of the stereo engine's 114,000 updates
+per second, so the subcarrier is simply the data signal with its sign flipped on every
+other update. That reproduces only one carrier phase — 90° from the pilot's third
+harmonic — and the RDS standard (IEC 62106) allows exactly that ("in phase or in
+quadrature"). The data path follows the standard: 104-bit groups (station name: 4 × group
+0A; RadioText: up to 16 × group 2A) with check words, differential and biphase coding at
+1187.5 bit/s, and the standard's data-shaping filter (96 updates per bit).
+
+- It uses the 114 kHz engine, so it has stereo's ±19 kHz limit (about 12 dB quieter
+  than mono) whether or not stereo is on: `rds on` alone gives **mono + RDS** (no pilot),
+  `stereo on` too gives **stereo + RDS**. RDS takes 10% of the deviation (≈ ±2.4 kHz).
+- RDS is only sent while audio plays (like the stereo pilot), so the radio may clear the
+  name during long pauses.
+- Checked on the laptop (`tools/host_test.sh`): a simulated receiver that knows nothing
+  about our phase (57 kHz I/Q mix, squaring phase recovery, biphase decisions, block sync
+  by syndrome) decodes the name and text from a model of the transmitter — rounding to
+  whole register steps, 1% skipped slots, each value held until the next update — with
+  all blocks valid; the data spectrum stays within ±2.4 kHz of 57 kHz (42 dB down outside).
+- Measured on the chip: 113,946 updates/s (0.05% skipped), no producer underruns,
+  11.4 groups/s, `rf` PASS in both mono + RDS and stereo + RDS. **Not yet confirmed on a
+  real radio display.**
 
 ## Option 2: external transistor transmitter
 
@@ -174,8 +220,7 @@ oscillator will drift with temperature, so expect to retune now and then.
 
 ## Limitations
 
-- Full-loudness audio is mono; stereo is the reduced-loudness experimental mode above.
-  No RDS (song titles) — that needs a dedicated FM chip such as the QN8027.
+- Full-loudness audio is mono; stereo and RDS use the reduced-loudness 114 kHz engine.
 - 90.0 and 100.0 MHz (±~85 kHz) can't be used: the PLL fraction would wrap during
   modulation. Every other channel from 87.5 to 108.0 works.
 - Saving settings pauses the modulator for a few milliseconds (a short click), so it waits

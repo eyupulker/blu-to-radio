@@ -137,6 +137,7 @@ volatile uint32_t st_fill, st_underruns, st_crossings, st_residuals, st_late, st
 volatile uint32_t st_late5, st_late20;  // samples whose writes were >5 / >20 us late
 volatile uint32_t st_wsec_max;          // longest register-write section (cycles)
 volatile uint32_t st_skips;             // stereo: update slots skipped to stay phase-locked
+volatile uint32_t st_late_playing;      // resyncs while Bluetooth music was playing
 volatile uint64_t st_work_sum;
 volatile float st_trim, st_peak, st_min_gain = 1.0f, st_min_hf = 1.0f, st_agc = 1.0f;
 volatile uint64_t st_samples_out;
@@ -403,6 +404,7 @@ void IRAM_ATTR run_mono() {
     bool resynced = false;
     if (lag > (int32_t)(10 * (cpu_hz / MOD_RATE_HZ))) {  // e.g. stalled by a flash write
       st_late = st_late + 1;
+      if (st_playing) st_late_playing = st_late_playing + 1;
       target = xthal_get_ccount();
       frac_acc = 0;
       resynced = true;
@@ -687,7 +689,10 @@ void IRAM_ATTR run_stereo() {
     }
     if (lag > (int32_t)(2 * period)) {  // fell behind: jump to the slot that is due now
       const uint32_t behind = (uint32_t)lag / period;  // close enough; the clock re-anchors below
-      if (lag > (int32_t)(cpu_hz / 100)) st_late = st_late + 1;  // >10 ms (flash write)
+      if (lag > (int32_t)(cpu_hz / 100)) {  // >10 ms (flash write)
+        st_late = st_late + 1;
+        if (st_playing) st_late_playing = st_late_playing + 1;
+      }
       st_skips = st_skips + behind;
       n += behind;
       target += behind * period;
@@ -966,6 +971,7 @@ FmStats fm_read_stats() {
   s.mpx_underruns = st_mpx_underruns;
   st_mpx_underruns = 0;
   s.late = st_late;
+  s.late_playing = st_late_playing;
   static uint64_t last_out = 0, last_sum = 0;
   const uint64_t out = st_samples_out, sum = st_work_sum;
   const float cyc_per_us = getCpuFrequencyMhz();

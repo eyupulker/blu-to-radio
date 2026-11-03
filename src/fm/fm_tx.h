@@ -24,6 +24,7 @@ struct FmStats {
   uint32_t crossings;     // byte-boundary crossings (3-write transitions) since last read
   uint32_t residuals;     // crossings that could not be fully cancelled since last read
   uint32_t late;          // timing resyncs (modulator fell >10 samples behind)
+  uint32_t late_playing;  // ...of which while Bluetooth music was playing (audible ticks)
   float work_avg_us;      // modulator work per sample (budget: 22.7 us at 44.1 kHz)
   float work_max_us;
   float lag_max_us;       // worst lateness of a sample's register writes (timing jitter)

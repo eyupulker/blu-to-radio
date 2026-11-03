@@ -13,6 +13,7 @@
 #include "button.h"
 #include "config.h"
 #include "esp_bt_device.h"
+#include "esp_gap_bt_api.h"
 #include "esp_core_dump.h"
 #include "esp_ota_ops.h"
 #include "esp_task_wdt.h"
@@ -375,11 +376,12 @@ static void print_status(Print &out) {
              s.late20 / secs, s.wsec_max_us);
   if (s.fast) out.printf("%u RDS groups sent; ", s.rds_groups);
   if (s.fast)
-    out.printf("stereo slots skipped %.0f/s (to stay phase-locked), producer underruns %.0f/s, resyncs %u\n",
-               s.skips / secs, s.mpx_underruns / secs, s.late);
+    out.printf("stereo slots skipped %.0f/s (to stay phase-locked), producer underruns %.0f/s, resyncs %u "
+               "(%u during music)\n",
+               s.skips / secs, s.mpx_underruns / secs, s.late, s.late_playing);
   else
-    out.printf("byte crossings %.0f/s (uncancelled %.0f/s), resyncs %u\n", s.crossings / secs, s.residuals / secs,
-               s.late);
+    out.printf("byte crossings %.0f/s (uncancelled %.0f/s), resyncs %u (%u during music)\n", s.crossings / secs,
+               s.residuals / secs, s.late, s.late_playing);
   print_rds(out);
   print_restarts(out);
 }
@@ -579,6 +581,18 @@ static void handle_line(char *line, Print &out) {
     } else {
       print_rds(out);
       out.println("use: rds on|off, rds name <text>, rds text [<text>], rds pi <hex>");
+    }
+  } else if (c == "btscan") {
+    // Diagnostic: while waiting for a phone, Bluetooth listens for pairing/connections
+    // (page + inquiry scans); the radio's calibration then holds the analog bus for up to
+    // ~0.5 ms. Connected phones turn scanning off by themselves.
+    bool on = true;
+    if (!parse_switch(arg, "on", "off", on)) {
+      out.println("usage: btscan on|off  (off = invisible to phones until restart)");
+    } else {
+      esp_bt_gap_set_scan_mode(on ? ESP_BT_CONNECTABLE : ESP_BT_NON_CONNECTABLE,
+                               on ? ESP_BT_GENERAL_DISCOVERABLE : ESP_BT_NON_DISCOVERABLE);
+      out.printf("Bluetooth scanning %s\n", on ? "on (visible, connectable)" : "off");
     }
   } else if (c == "bus") {
     float worst = 0;
