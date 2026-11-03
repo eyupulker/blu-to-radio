@@ -140,6 +140,9 @@ volatile uint32_t st_skips;             // stereo: update slots skipped to stay 
 volatile uint32_t st_late_playing;      // resyncs while Bluetooth music was playing
 volatile uint64_t st_work_sum;
 volatile float st_trim, st_peak, st_min_gain = 1.0f, st_min_hf = 1.0f, st_agc = 1.0f;
+// The same three, read separately by the companion app's level meter (fm_read_meter),
+// so its polling doesn't reset what the 'status' command reports.
+volatile float st_m_peak, st_m_min_gain = 1.0f, st_m_min_hf = 1.0f;
 volatile uint64_t st_samples_out;
 volatile bool st_playing;
 volatile uint16_t st_on_air_frac;  // centre fraction actually on air (stereo shifts it)
@@ -452,12 +455,15 @@ void IRAM_ATTR run_mono() {
     }
     const float mag_in = fabsf(in);
     if (mag_in > st_peak) st_peak = mag_in;
+    if (mag_in > st_m_peak) st_m_peak = mag_in;
 
     // ---- 3. pre-emphasis, limiters, 15 kHz low-pass ----
     float y = in;
     emph.process(&y, s_hf_on);
     if (emph.gain < st_min_gain) st_min_gain = emph.gain;
     if (emph.hf_gain < st_min_hf) st_min_hf = emph.hf_gain;
+    if (emph.gain < st_m_min_gain) st_m_min_gain = emph.gain;
+    if (emph.hf_gain < st_m_min_hf) st_m_min_hf = emph.hf_gain;
     for (int s = 0; s < 2; s++) {  // transposed direct form II
       const float *c = LPF_SOS[s];
       const float out = c[0] * y + z[s][0];
@@ -565,10 +571,13 @@ struct StereoDsp {
     }
     const float pk = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
     if (pk > st_peak) st_peak = pk;
+    if (pk > st_m_peak) st_m_peak = pk;
     float lr[2] = {l, r};
     emph.process(lr, s_hf_on);
     if (emph.gain < st_min_gain) st_min_gain = emph.gain;
     if (emph.hf_gain < st_min_hf) st_min_hf = emph.hf_gain;
+    if (emph.gain < st_m_min_gain) st_m_min_gain = emph.gain;
+    if (emph.hf_gain < st_m_min_hf) st_m_min_hf = emph.hf_gain;
     float yl = lr[0], yr = lr[1];
     for (int s = 0; s < 3; s++) {
       const float *c = ST_LPF[s];
@@ -941,7 +950,7 @@ void fm_set_source_rate(uint32_t hz) {
   if (hz >= 8000 && hz <= 96000) s_src_rate.store(hz);
 }
 
-FmStats fm_read_stats() {
+FmStats fm_read_stats(bool reset) {
   FmStats s;
   s.carrier_mhz = fm_on_air_mhz();
   s.stereo = s_stereo;
@@ -956,38 +965,51 @@ FmStats fm_read_stats() {
   s.samples_in = s_samples_in.load();
   s.samples_out = st_samples_out;
   s.peak = st_peak;
-  st_peak = 0;
+  if (reset) st_peak = 0;
   s.min_gain = st_min_gain;
-  st_min_gain = 1.0f;
+  if (reset) st_min_gain = 1.0f;
   s.min_hf_gain = st_min_hf;
-  st_min_hf = 1.0f;
+  if (reset) st_min_hf = 1.0f;
   s.agc_gain = s_agc_on ? st_agc : 1.0f;
   s.crossings = st_crossings;
-  st_crossings = 0;
+  if (reset) st_crossings = 0;
   s.residuals = st_residuals;
-  st_residuals = 0;
+  if (reset) st_residuals = 0;
   s.skips = st_skips;
-  st_skips = 0;
+  if (reset) st_skips = 0;
   s.mpx_underruns = st_mpx_underruns;
-  st_mpx_underruns = 0;
+  if (reset) st_mpx_underruns = 0;
   s.late = st_late;
   s.late_playing = st_late_playing;
   static uint64_t last_out = 0, last_sum = 0;
   const uint64_t out = st_samples_out, sum = st_work_sum;
   const float cyc_per_us = getCpuFrequencyMhz();
   s.work_avg_us = out > last_out ? (sum - last_sum) / (float)(out - last_out) / cyc_per_us : 0;
-  last_out = out;
-  last_sum = sum;
+  if (reset) {
+    last_out = out;
+    last_sum = sum;
+  }
   s.work_max_us = st_work_max / cyc_per_us;
-  st_work_max = 0;
+  if (reset) st_work_max = 0;
   s.lag_max_us = st_lag_max / cyc_per_us;
-  st_lag_max = 0;
+  if (reset) st_lag_max = 0;
   s.wsec_max_us = st_wsec_max / cyc_per_us;
-  st_wsec_max = 0;
+  if (reset) st_wsec_max = 0;
   s.late5 = st_late5;
-  st_late5 = 0;
+  if (reset) st_late5 = 0;
   s.late20 = st_late20;
-  st_late20 = 0;
+  if (reset) st_late20 = 0;
   s.playing = st_playing;
   return s;
+}
+
+FmMeter fm_read_meter() {
+  FmMeter m;
+  m.peak = st_m_peak;
+  st_m_peak = 0;
+  m.min_gain = st_m_min_gain;
+  st_m_min_gain = 1.0f;
+  m.min_hf_gain = st_m_min_hf;
+  st_m_min_hf = 1.0f;
+  return m;
 }

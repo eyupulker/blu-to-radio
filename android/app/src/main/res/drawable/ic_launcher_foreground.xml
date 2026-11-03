@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tuning needle between broadcast waves -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M45.5,45.5 A12,12 0 0,0 45.5,62.5 M39.9,39.9 A20,20 0 0,0 39.9,68.1 M62.5,45.5 A12,12 0 0,1 62.5,62.5 M68.1,39.9 A20,20 0 0,1 68.1,68.1"
+        android:strokeWidth="3.6"
+        android:strokeColor="#7CF5DC"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M54,35 L54,73"
+        android:strokeWidth="3.6"
+        android:strokeColor="#FF6B3D"
+        android:strokeLineCap="round" />
+</vector>

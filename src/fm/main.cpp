@@ -341,11 +341,75 @@ static void print_help(Print &out) {
       "  rf                  on-chip check: carrier frequency + modulation depth\n"
       "  demod               measure the deviation of whatever is on air (<50 Hz content)\n"
       "  crash               details of the last recorded crash, if any\n"
+      "  play|pause|next|prev  control the phone's music\n"
+      "  j                   all settings and live values as one JSON line (companion app)\n"
       "BOOT button: 1 press play/pause, 2 next track, 3 previous, 4 RDS on/off,\n"
       "             hold 1 s (LED blinks) test tone, hold 3 s (LED flickers) stereo/mono");
 }
 
 static float db(float x) { return x > 0 ? 20 * log10f(x) : -99.0f; }
+
+// ---- companion app -----------------------------------------------------------
+// The app polls 'j' a few times a second and gets everything on one line.
+static void json_str(Print &out, const char *key, const char *v) {
+  out.printf(",\"%s\":\"", key);
+  for (const unsigned char *p = (const unsigned char *)v; *p; p++) {
+    if (*p == '"' || *p == '\\') {
+      out.write('\\');
+      out.write(*p);
+    } else if (*p < 0x20) {
+      out.printf("\\u%04x", *p);
+    } else {
+      out.write(*p);
+    }
+  }
+  out.write('"');
+}
+
+static void print_json(Print &out) {
+  const FmStats s = fm_read_stats(false);
+  const FmMeter m = fm_read_meter();
+  char ps[9], text[65], title[100], artist[100];
+  uint16_t pi;
+  fm_rds_get(ps, text, &pi);
+  portENTER_CRITICAL(&g_meta_mux);
+  memcpy(title, g_title, sizeof title);
+  memcpy(artist, g_artist, sizeof artist);
+  portEXIT_CRITICAL(&g_meta_mux);
+  title[sizeof title - 1] = artist[sizeof artist - 1] = 0;
+  out.printf("{\"v\":1,\"fw\":\"%s\",\"up\":%lu", g_boot.fw, (unsigned long)(millis() / 1000));
+  // transmitter
+  out.printf(",\"mhz\":%.2f,\"air\":%.3f,\"st\":%d,\"rds\":%d,\"want_st\":%d,\"want_rds\":%d,\"paused\":%d",
+             g_set.mhz, s.carrier_mhz, s.stereo, s.rds, g_set.stereo, g_set.rds, g_fast_suspended);
+  out.printf(",\"maxdev\":%.1f,\"dev\":%.1f,\"share\":%.2f,\"gain\":%.2f,\"drive\":%d,\"tone\":%d", g_set.dev_khz,
+             fm_deviation_khz(), fm_audio_share(), g_set.gain, g_set.drive, fm_tone_on());
+  out.printf(",\"vol_fixed\":%d,\"agc\":%d,\"hf\":%d", g_set.vol_fixed, g_set.agc, g_set.hf);
+  // RDS
+  json_str(out, "ps", ps);
+  json_str(out, "ps_set", g_set.ps.c_str());
+  out.printf(",\"pi\":\"%04X\"", pi);
+  json_str(out, "rt", text);
+  json_str(out, "rt_fixed", g_rt_manual.c_str());
+  out.printf(",\"groups\":%u", s.rds_groups);
+  // Bluetooth and music
+  out.printf(",\"bt\":%d,\"play\":%d,\"rate\":%u,\"btvol\":%d", g_connected, s.playing, s.src_rate,
+             a2dp.get_volume());
+  json_str(out, "title", title);
+  json_str(out, "artist", artist);
+  // levels (dB) since the last 'j'
+  out.printf(",\"peak\":%.1f,\"agc_db\":%.1f,\"lim_db\":%.1f,\"hf_db\":%.1f", db(m.peak), db(s.agc_gain),
+             db(m.min_gain), db(m.min_hf_gain));
+  // health
+  out.printf(",\"buf_ms\":%.0f,\"ppm\":%.0f,\"under\":%u,\"drop\":%u,\"resync\":%u,\"resync_music\":%u",
+             s.src_rate ? s.fill * 1000.0f / s.src_rate : 0.0f, s.trim_ppm, s.underruns, s.overflows, s.late,
+             s.late_playing);
+  out.printf(",\"heap\":%u,\"starts\":%u,\"crashes\":%u,\"wdogs\":%u,\"dips\":%u,\"crash\":%d",
+             (unsigned)esp_get_free_heap_size(), g_boot.starts, g_boot.crashes, g_boot.watchdogs, g_boot.dips,
+             g_boot.have_crash);
+  json_str(out, "reset", reason_text(g_boot.reason));
+  json_str(out, "note", g_boot.note.c_str());
+  out.print("}\n");
+}
 
 static void print_status(Print &out) {
   FmStats s = fm_read_stats();
@@ -604,6 +668,18 @@ static void handle_line(char *line, Print &out) {
     demod_check(out);
   } else if (c == "crash") {
     print_crash(out);
+  } else if (c == "j" || c == "json") {
+    print_json(out);
+  } else if (c == "play" || c == "pause" || c == "next" || c == "prev") {
+    if (!g_connected) {
+      out.println("no phone connected");
+    } else {
+      if (c == "play") a2dp.play();
+      else if (c == "pause") a2dp.pause();
+      else if (c == "next") a2dp.next();
+      else a2dp.previous();
+      out.printf("%s sent to the phone\n", c.c_str());
+    }
   } else {
     out.println("unknown command, type 'help'");
   }
@@ -665,7 +741,7 @@ static void console_task(void *) {
   esp_task_wdt_add(nullptr);
   uint32_t last_samples = fm_samples_out(), progress_ms = millis();
 
-  char line[64];
+  char line[160];
   size_t len = 0;
   ButtonDecoder btn;
   uint32_t blink_ms = 0, reconnect_at = 0, playing_since = 0;
@@ -685,9 +761,9 @@ static void console_task(void *) {
       }
     }
     // commands from the phone (Bluetooth serial)
-    char pl[64];
+    char pl[160];
     while (spp_console_read_line(pl, sizeof pl)) {
-      Serial.printf("[spp] > %s\n", pl);
+      if (strcmp(pl, "j") != 0) Serial.printf("[spp] > %s\n", pl);  // (the app polls 'j' constantly)
       handle_line(pl, spp_out());
       spp_out().flush();
     }

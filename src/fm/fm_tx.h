@@ -75,7 +75,15 @@ bool fm_tone_on();
 void fm_push_audio(const int16_t *lr, size_t frames);
 void fm_set_source_rate(uint32_t hz);
 
-FmStats fm_read_stats();
+// reset = false leaves the "since last read" fields for the next reader.
+FmStats fm_read_stats(bool reset = true);
+// Level meter for the companion app, with its own "since last read" state.
+struct FmMeter {
+  float peak;         // input peak (1.0 = full scale)
+  float min_gain;     // smallest full-band limiter gain
+  float min_hf_gain;  // smallest treble limiter gain
+};
+FmMeter fm_read_meter();
 bool fm_playing();           // Bluetooth audio is streaming (not paused, no test tone)
 uint32_t fm_samples_out();   // modulator progress counter (for the stall watchdog)
 

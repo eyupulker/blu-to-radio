@@ -7,7 +7,7 @@
 #include "freertos/queue.h"
 
 namespace {
-constexpr size_t kLineMax = 64;
+constexpr size_t kLineMax = 160;  // 'rds text' + 64 characters of UTF-8
 struct Line {
   char text[kLineMax];
 };
@@ -88,7 +88,7 @@ SppPrint s_out;
 
 void spp_console_begin(const char *service_name) {
   s_name = service_name;
-  s_lines = xQueueCreate(4, sizeof(Line));
+  s_lines = xQueueCreate(8, sizeof(Line));
   if (esp_spp_register_callback(on_spp) != ESP_OK || esp_spp_init(ESP_SPP_MODE_CB) != ESP_OK)
     Serial.println("[spp] init failed; phone console unavailable");
 }

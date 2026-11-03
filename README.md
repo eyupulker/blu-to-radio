@@ -56,14 +56,48 @@ play music. The ESP32 reconnects to the last phone automatically on power-up.
 
 ## Control from your phone (Android)
 
-The ESP32 also runs a Bluetooth serial console next to the music connection:
+### The BT-FM app (`android/`)
+
+A companion app, like the ones that come with Bluetooth headphones. It shows the
+transmitter as a car radio would: the frequency on a glowing segment display, the RDS
+station name and scrolling song title on a dot-matrix line, and a level meter. Under it
+sits a dial scale: drag or fling it to tune, and it clicks at every 0.1 MHz. Everything
+the console can set is a switch or slider in the app:
+
+- mono/stereo and RDS
+- volume, auto level, treble limiter, gain
+- station name and text
+- deviation, RF power and PI
+- test tone
+
+There's a one-tap RF self-test, play/pause/next/previous for the phone, a Health page
+(dropouts, ticks during music, restarts, crash record) and a raw console.
+
+It talks to the board over the same Bluetooth serial console as below. It polls a
+compact `j` command (one JSON line) 4 times a second while open, and closes the link
+20 s after it goes to the background. Android 8+; iPhones don't allow classic Bluetooth
+serial.
+
+Build and install (JDK 17 and the Android SDK; this machine has them in `~/Android`):
+
+```
+cd android
+JAVA_HOME=~/Android/jdk-17 ANDROID_HOME=~/Android/Sdk ./gradlew assembleRelease
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+Xiaomi/HyperOS refuses the *first* install over USB (`INSTALL_FAILED_USER_RESTRICTED`).
+Copy the APK to the phone and open it in the Files app once; after that, `adb install -r`
+updates work. Fonts: Barlow (SIL Open Font License, `android/FONT-LICENSE-Barlow.txt`).
+
+### Any serial terminal
 
 1. Install **"Serial Bluetooth Terminal"** (Kai Morich) from the Play Store.
 2. ☰ → Devices → *Bluetooth Classic* → **BT-FM 108.0** (already paired) → connect.
 3. Type any command below, e.g. `freq 107.7` or `stereo on`. Music keeps playing.
 
-Tip: long-press the app's M1–M7 buttons to store one-tap commands. iPhones don't allow
-classic Bluetooth serial, so this is Android-only. USB serial (115200 baud) still works too.
+Tip: long-press the app's M1–M7 buttons to store one-tap commands. USB serial
+(115200 baud) still works too.
 
 ## Console commands (phone or USB)
 
@@ -88,6 +122,8 @@ classic Bluetooth serial, so this is Android-only. USB serial (115200 baud) stil
 | `bus` | diagnostic: time of one analog-bus register write |
 | `crash` | details of the last recorded crash (task, program counter, backtrace) |
 | `btscan on\|off` | diagnostic: Bluetooth pairing/connection scanning (see "Bluetooth stalls") |
+| `play` / `pause` / `next` / `prev` | control the music on the connected phone (AVRCP) |
+| `j` | all settings and live values as one JSON line (used by the app) |
 
 `tools/serial_cmd.py status rf` sends commands without resetting the board.
 
