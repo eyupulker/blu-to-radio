@@ -15,7 +15,9 @@ struct FmStats {
   uint64_t samples_in;
   uint64_t samples_out;
   float peak;             // input peak since last read (1.0 = full scale)
-  float min_gain;         // smallest limiter gain since last read
+  float min_gain;         // smallest full-band limiter gain since last read
+  float min_hf_gain;      // smallest treble-boost gain (HF limiter) since last read
+  float agc_gain;         // current automatic level control gain (1 = off / no boost)
   uint32_t crossings;     // byte-boundary crossings (3-write transitions) since last read
   uint32_t residuals;     // crossings that could not be fully cancelled since last read
   uint32_t late;          // timing resyncs (modulator fell >10 samples behind)
@@ -47,6 +49,8 @@ const char *fm_check_frequency(float mhz, float dev_khz);
 
 void fm_set_deviation_khz(float khz);
 void fm_set_gain(float gain);
+void fm_set_agc(bool on);         // slow automatic level control (boost only, up to +12 dB)
+void fm_set_hf_limiter(bool on);  // limit the pre-emphasis treble boost before the whole signal
 void fm_set_drive(int drive);
 // hz <= 0 turns the tone off. While a tone is on, Bluetooth audio is muted.
 void fm_set_tone(float hz, float level);
@@ -57,6 +61,8 @@ void fm_push_audio(const int16_t *lr, size_t frames);
 void fm_set_source_rate(uint32_t hz);
 
 FmStats fm_read_stats();
+bool fm_playing();           // Bluetooth audio is streaming (not paused, no test tone)
+uint32_t fm_samples_out();   // modulator progress counter (for the stall watchdog)
 
 // Diagnostic: average (and worst) time of one analog-bus register write, in us.
 float fm_measure_bus_write_us(int count, float *max_us);  // also resets the "since last read" fields

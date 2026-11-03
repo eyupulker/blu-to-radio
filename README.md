@@ -1,7 +1,7 @@
 # blu-to-radio: Bluetooth → FM transmitter on a bare ESP32
 
 Your phone streams music to the ESP32 over Bluetooth (A2DP), and the ESP32 rebroadcasts
-it as a mono FM signal (default **108.0 MHz**) that any car or home radio can tune to.
+it as a mono FM signal (default **107.9 MHz**) that any car or home radio can tune to.
 There is no FM module. The RF carrier comes from the ESP32's own audio PLL (APLL),
 retuned 44,100 times per second.
 
@@ -20,7 +20,7 @@ chips either lack the APLL clock output or lack Bluetooth Classic.
 | **GPIO16** (often labelled RX2) | 220 Ω series resistor → π filter → antenna |
 | GND | filter ground |
 | GPIO25 | *(optional)* audio for the transistor-transmitter option |
-| BOOT button | short press: 1 kHz test tone (to find the station); hold 1.5 s: stereo/mono |
+| BOOT button | 1 press: play/pause · 2 presses: next track · 3 presses: previous track · hold 1 s (LED starts blinking): 1 kHz test tone · hold 3 s (LED flickers): stereo/mono |
 | LED (GPIO2) | solid = phone connected, blinking = test tone |
 
 **Low-pass filter.** This one is needed for real use. The pin outputs a square wave, so
@@ -51,16 +51,20 @@ pio run -e fm -t upload        # main firmware
 pio device monitor             # console, 115200 baud
 ```
 
-Then pair your phone with **"BT-FM 108.0"** (no PIN), tune the radio to **108.0**, and
+Then pair your phone with **"BT-FM 107.9"** (no PIN), tune the radio to **107.9**, and
 play music. The ESP32 reconnects to the last phone automatically on power-up.
+
+The whole signal (carrier ± deviation) has to stay inside 87.5–108.0 MHz, because
+108.0–118 MHz is aircraft radio navigation. At the full ±75 kHz deviation that makes
+**87.6–107.9 MHz** usable; `freq` refuses anything closer to the edges.
 
 ## Control from your phone (Android)
 
 The ESP32 also runs a Bluetooth serial console next to the music connection:
 
 1. Install **"Serial Bluetooth Terminal"** (Kai Morich) from the Play Store.
-2. ☰ → Devices → *Bluetooth Classic* → **BT-FM 108.0** (already paired) → connect.
-3. Type any command below, e.g. `freq 107.9` or `stereo on`. Music keeps playing.
+2. ☰ → Devices → *Bluetooth Classic* → **BT-FM 107.9** (already paired) → connect.
+3. Type any command below, e.g. `freq 107.7` or `stereo on`. Music keeps playing.
 
 Tip: long-press the app's M1–M7 buttons to store one-tap commands. iPhones don't allow
 classic Bluetooth serial, so this is Android-only. USB serial (115200 baud) still works too.
@@ -69,9 +73,12 @@ classic Bluetooth serial, so this is Android-only. USB serial (115200 baud) stil
 
 | command | what it does |
 |---------|--------------|
-| `status` | frequency, Bluetooth state, buffer, levels, modulator timing |
-| `freq 107.9` | change frequency (saved; Bluetooth name updates after reboot) |
+| `status` | frequency, Bluetooth state, buffer, levels, modulator timing, restart history |
+| `freq 107.7` | change frequency (saved; the Bluetooth name follows) |
 | `stereo on` / `stereo off` | **experimental** FM stereo, or mono (saved) — see below |
+| `volume fixed` / `volume phone` | fixed (default): ignore the phone's volume slider and always send full level; set the loudness with the radio's knob. Less hiss than turning the phone down. |
+| `agc on` / `agc off` | automatic level control (default on): lifts quiet tracks and podcasts by up to +12 dB, never turns loud music down |
+| `hf on` / `hf off` | treble limiter (default on): a loud cymbal or "s" no longer turns the whole mix down — see below |
 | `dev 75` | max deviation in kHz, 5–75 (75 = standard broadcast loudness) |
 | `gain 1.0` | input gain before the limiter |
 | `drive 0..3` | RF pin drive strength (default 3 = max) |
@@ -79,8 +86,26 @@ classic Bluetooth serial, so this is Android-only. USB serial (115200 baud) stil
 | `rf` | **on-chip check**: measures the carrier on GPIO16 and the modulation depth |
 | `demod` | measures deviation of what is on air (content below ~50 Hz) |
 | `bus` | diagnostic: time of one analog-bus register write |
+| `crash` | details of the last recorded crash (task, program counter, backtrace) |
 
 `tools/serial_cmd.py status rf` sends commands without resetting the board.
+
+Settings are saved to flash when the music pauses, or 20 s after the last change while
+it plays (a flash write pauses the transmitter for a few ms, which is an audible click).
+`freq` and `stereo` save right away, since they interrupt the signal anyway.
+
+## Unattended use (car)
+
+- **Restart history.** `status` ends with the reason for the last start (power-on, crash,
+  watchdog, power dip) and counts of each since this firmware was flashed. A power dip
+  is typical when a car's USB socket sags while the engine starts.
+- **Crash records.** After a crash or watchdog restart, a summary of the ESP32's core
+  dump (task, program counter, backtrace) is kept in flash until it's replaced by the
+  next one; `crash` prints it with the command to decode it on the laptop. Decoding
+  needs the `firmware.elf` of the build that crashed, so keep a copy of what you flash.
+- **Watchdogs.** If the transmitter stops producing samples for 3 s, the board restarts
+  and reports "transmitter stalled"; if the console task hangs for 8 s, the task
+  watchdog restarts it. Either way the phone reconnects automatically.
 
 ## How it works (and what was measured on this chip)
 
@@ -100,11 +125,26 @@ to each candidate pin and counts edges with the ESP32's own pulse counter (PCNT)
 | Bluetooth radio (core 0) shares the analog-bus lock, delaying ~100 writes/s by 5–35 µs | every write is timestamped; the phase error goes into the error-feedback quantizer |
 
 Signal chain (on core 1, one pass per 44.1 kHz sample): Bluetooth PCM (core 0) →
-lock-free ring buffer (~93 ms) → resampler that tracks the phone's clock drift →
-mono → gain → **50 µs pre-emphasis** (Turkey/EU; set `PREEMPH_US` to 75 for the
-Americas) → peak limiter → 15 kHz elliptic low-pass (−56 dB at the 19 kHz stereo pilot)
-→ fraction quantizer with error feedback → APLL registers. Bluetooth and the console
-run on core 0.
+lock-free ring buffer (~93 ms) → clock-drift tracking → gain → automatic level control
+→ mono → **50 µs pre-emphasis** (Turkey/EU; set `PREEMPH_US` to 75 for the Americas)
+→ treble limiter → peak limiter → 15 kHz elliptic low-pass (−56 dB at the 19 kHz
+stereo pilot) → fraction quantizer with error feedback → APLL registers. Bluetooth and
+the console run on core 0.
+
+- **Clock drift.** The phone's and the ESP32's crystals differ by some ppm, so the buffer
+  slowly fills or drains. For a 44.1 kHz phone, samples are taken one-to-one and the
+  *transmitter's update rate* follows the phone's clock instead (`drift trim` in
+  `status`), so the audio isn't interpolated at all. Earlier builds interpolated
+  linearly, and because the interpolation point swept slowly from 0 to 1, the treble
+  dipped and recovered about once a second (−2.4 dB at 10 kHz, −6.4 dB at 15 kHz at the
+  worst point). 48 kHz phones and the stereo path use 4-point cubic interpolation
+  (−0.7 dB at 10 kHz at the worst point).
+- **Treble limiter.** Pre-emphasis boosts the treble (about +11 dB at 10 kHz), so loud
+  cymbals and "s" sounds reach the limit first. The treble limiter first takes back only
+  that boost, as broadcast processors do; the whole signal is turned down only if it is
+  still too loud. `hf off` restores the plain whole-signal limiter for comparison.
+
+The DSP blocks and the button logic have laptop-side tests: `tools/host_test.sh`.
 
 ## Experimental stereo (`stereo on`)
 
@@ -117,7 +157,7 @@ running one analog-bus write takes ~5.4 µs. So:
 
 - only the low register byte may change: deviation is **±19 kHz instead of ±75 kHz**,
   about 12 dB quieter than mono (turn the radio up; expect more hiss);
-- the carrier sits on the nearest 39 kHz grid point (108.0 → 107.988 MHz);
+- the carrier sits on the nearest 39 kHz grid point (107.9 → 107.910 MHz);
 - the work is split across cores: core 0 builds the multiplex (38 kHz L/R DSP, ×3
   interpolation filter, pilot/subcarrier) ~27 ms ahead, core 1 writes one register every
   8.77 µs and skips slots rather than drifting when the bus is busy, so the pilot stays
@@ -126,7 +166,7 @@ running one analog-bus write takes ~5.4 µs. So:
   that was caused by stereo is still being checked. Safety net: if the Bluetooth link drops
   while in stereo, the transmitter falls back to mono by itself.
 
-Measured on the chip: carrier 107.9881 MHz (expected 107.9883), left-only test tone
+Measured on the chip (set to 108.0, before the band-edge rule): carrier 107.9881 MHz (expected 107.9883), left-only test tone
 ±6.9 kHz (expected ±6.9 kHz), ~1% of slots skipped.
 
 ## Option 2: external transistor transmitter
@@ -141,5 +181,9 @@ oscillator will drift with temperature, so expect to retune now and then.
 - Full-loudness audio is mono; stereo is the reduced-loudness experimental mode above.
   No RDS (song titles) — that needs a dedicated FM chip such as the QN8027.
 - 90.0 and 100.0 MHz (±~85 kHz) can't be used: the PLL fraction would wrap during
-  modulation. Every other channel from 87.5 to 108.0 works.
-- Writing settings to flash pauses the modulator for a few milliseconds (a short click).
+  modulation. Every other channel from 87.6 to 107.9 works.
+- Saving settings pauses the modulator for a few milliseconds (a short click), so it waits
+  for a pause in the music (or 20 s); a setting changed less than 20 s before the power
+  is cut while music plays is lost.
+- The console has no password: anyone who can pair (no PIN, like commercial car
+  transmitters) can also send commands.

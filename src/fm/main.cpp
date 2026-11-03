@@ -5,11 +5,17 @@
 // Console: USB serial (115200 baud) or Bluetooth serial from a phone app; type "help".
 #include <Arduino.h>
 #include <Preferences.h>
+#include <math.h>
 
 #include <algorithm>
 
 #include "BluetoothA2DPSink.h"
+#include "button.h"
 #include "config.h"
+#include "esp_bt_device.h"
+#include "esp_core_dump.h"
+#include "esp_ota_ops.h"
+#include "esp_task_wdt.h"
 #include "fm_tx.h"
 #include "rf_meter.h"
 #include "spp_console.h"
@@ -35,7 +41,16 @@ struct Settings {
   float mhz, dev_khz, gain;
   int drive;
   bool stereo;
+  bool vol_fixed;  // ignore the phone's volume slider (full level; the radio's knob sets loudness)
+  bool agc;        // automatic level control
+  bool hf;         // treble (pre-emphasis) limiter
 } g_set;
+
+// ---- settings in flash ---------------------------------------------------------
+// Writing flash stalls the transmitter for a few ms (an audible click), so most
+// changes are saved when the music pauses, or 20 s after the last change at the latest.
+static bool g_save_due = false;
+static uint32_t g_save_ms = 0;
 
 static void save_settings() {
   prefs.putFloat("mhz", g_set.mhz);
@@ -43,10 +58,158 @@ static void save_settings() {
   prefs.putFloat("gain", g_set.gain);
   prefs.putInt("drive", g_set.drive);
   prefs.putBool("stereo", g_set.stereo);
+  prefs.putBool("volfixed", g_set.vol_fixed);
+  prefs.putBool("agc", g_set.agc);
+  prefs.putBool("hf", g_set.hf);
+  g_save_due = false;
+}
+static void request_save() {
+  g_save_due = true;
+  g_save_ms = millis();
+}
+
+// (isKey avoids NOT_FOUND error logs on the first boot; values are range-checked so a
+// bad value in flash can't take the transmitter out of the band)
+static float load_float(const char *key, float def, float lo, float hi) {
+  if (!prefs.isKey(key)) return def;
+  const float v = prefs.getFloat(key, def);
+  return isfinite(v) && v >= lo && v <= hi ? v : def;
+}
+static bool load_bool(const char *key, bool def) { return prefs.isKey(key) ? prefs.getBool(key, def) : def; }
+
+static void load_settings() {
+  g_set.mhz = load_float("mhz", FM_DEFAULT_MHZ, FM_MIN_MHZ, FM_MAX_MHZ);
+  g_set.dev_khz = load_float("dev", MAX_DEV_KHZ_DEFAULT, 5, 75);
+  g_set.gain = load_float("gain", GAIN_DEFAULT, 0, 8);
+  g_set.drive = prefs.isKey("drive") ? prefs.getInt("drive", RF_DRIVE_DEFAULT) : RF_DRIVE_DEFAULT;
+  if (g_set.drive < 0 || g_set.drive > 3) g_set.drive = RF_DRIVE_DEFAULT;
+  g_set.stereo = load_bool("stereo", false);
+  g_set.vol_fixed = load_bool("volfixed", true);
+  g_set.agc = load_bool("agc", true);
+  g_set.hf = load_bool("hf", true);
+  if (fm_check_frequency(g_set.mhz, g_set.dev_khz)) g_set.mhz = FM_DEFAULT_MHZ;
+}
+
+// ---- restart records: why did it restart while nobody was watching? ------------
+struct BootInfo {
+  esp_reset_reason_t reason;
+  String note;  // set by our own restarts, e.g. "transmitter stalled"
+  uint32_t starts, crashes, watchdogs, dips;
+  char fw[9];  // first 8 hex digits of this firmware's ELF SHA-256
+  bool have_crash;
+  uint32_t crash_start;  // which start found the crash record
+  String crash_task, crash_fw;
+  uint32_t crash_pc;
+  uint32_t crash_bt[8];
+  uint8_t crash_depth;
+  bool crash_corrupted;
+} g_boot;
+
+static const char *reason_text(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON: return "power-on";
+    case ESP_RST_EXT: return "reset pin";
+    case ESP_RST_SW: return "software restart";
+    case ESP_RST_PANIC: return "CRASH";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "WATCHDOG";
+    case ESP_RST_BROWNOUT: return "POWER DIP (brownout)";
+    default: return "other";
+  }
+}
+
+static uint32_t bump(const char *key) {
+  const uint32_t v = prefs.getUInt(key, 0) + 1;
+  prefs.putUInt(key, v);
+  return v;
+}
+
+// Runs once at boot, before the transmitter starts (so its flash writes can't click).
+static void record_boot() {
+  g_boot.reason = esp_reset_reason();
+  char sha[17] = {0};
+  esp_ota_get_app_elf_sha256(sha, sizeof sha);
+  memcpy(g_boot.fw, sha, 8);
+  g_boot.fw[8] = 0;
+  // the counters start again with every newly flashed firmware
+  if (!prefs.isKey("fw") || prefs.getString("fw") != g_boot.fw) {
+    prefs.putString("fw", g_boot.fw);
+    for (const char *k : {"starts", "crashes", "wdogs", "dips"}) prefs.putUInt(k, 0);
+  }
+  g_boot.starts = bump("starts");
+  g_boot.crashes = prefs.getUInt("crashes", 0);
+  g_boot.watchdogs = prefs.getUInt("wdogs", 0);
+  g_boot.dips = prefs.getUInt("dips", 0);
+  if (prefs.isKey("why")) {
+    g_boot.note = prefs.getString("why");
+    prefs.remove("why");
+  }
+  const esp_reset_reason_t r = g_boot.reason;
+  const bool crashed = r == ESP_RST_PANIC, wdt = r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT;
+  if (crashed) g_boot.crashes = bump("crashes");
+  if (wdt || g_boot.note.length()) g_boot.watchdogs = bump("wdogs");
+  if (r == ESP_RST_BROWNOUT) g_boot.dips = bump("dips");
+
+  // A crash or watchdog leaves a core dump in flash; keep its summary in NVS so it
+  // survives later power cycles (the car) until someone types 'crash'.
+  if (crashed || wdt) {
+    esp_core_dump_summary_t *sum = new esp_core_dump_summary_t;
+    if (esp_core_dump_get_summary(sum) == ESP_OK) {
+      prefs.putUInt("cr_start", g_boot.starts);
+      prefs.putString("cr_task", String(sum->exc_task).substring(0, 15));
+      prefs.putString("cr_fw", String((const char *)sum->app_elf_sha256).substring(0, 8));
+      prefs.putUInt("cr_pc", sum->exc_pc);
+      const uint8_t depth = std::min<uint32_t>(sum->exc_bt_info.depth, 8);
+      prefs.putBytes("cr_bt", sum->exc_bt_info.bt, depth * sizeof(uint32_t));
+      prefs.putUChar("cr_depth", depth);
+      prefs.putBool("cr_bad", sum->exc_bt_info.corrupted);
+    }
+    delete sum;
+  }
+  g_boot.have_crash = prefs.isKey("cr_pc");
+  if (g_boot.have_crash) {
+    g_boot.crash_start = prefs.getUInt("cr_start", 0);
+    g_boot.crash_task = prefs.getString("cr_task");
+    g_boot.crash_fw = prefs.getString("cr_fw");
+    g_boot.crash_pc = prefs.getUInt("cr_pc", 0);
+    g_boot.crash_depth = prefs.getUChar("cr_depth", 0);
+    prefs.getBytes("cr_bt", g_boot.crash_bt, sizeof g_boot.crash_bt);
+    g_boot.crash_corrupted = prefs.getBool("cr_bad", false);
+  }
+}
+
+static void print_restarts(Print &out) {
+  out.printf("last start: %s%s%s; since this firmware (%s) was flashed: %u starts, %u crashes, %u watchdog "
+             "restarts, %u power dips\n",
+             reason_text(g_boot.reason), g_boot.note.length() ? " - " : "", g_boot.note.c_str(), g_boot.fw,
+             g_boot.starts, g_boot.crashes, g_boot.watchdogs, g_boot.dips);
+  if (g_boot.have_crash)
+    out.printf("a crash record is stored (start #%u, task '%s'); type 'crash' for details\n", g_boot.crash_start,
+               g_boot.crash_task.c_str());
+}
+
+static void print_crash(Print &out) {
+  if (!g_boot.have_crash) {
+    out.println("no crash recorded");
+    return;
+  }
+  out.printf("crash found at start #%u: task '%s', PC 0x%08x, firmware %s%s\n", g_boot.crash_start,
+             g_boot.crash_task.c_str(), g_boot.crash_pc, g_boot.crash_fw.c_str(),
+             g_boot.crash_fw == g_boot.fw ? " (the one running now)" : " (an OLDER firmware)");
+  out.print("backtrace:");
+  for (int i = 0; i < g_boot.crash_depth; i++) out.printf(" 0x%08x", g_boot.crash_bt[i]);
+  out.println(g_boot.crash_corrupted ? " (may be corrupted)" : "");
+  out.println("decode on the laptop with that firmware's ELF:\n"
+              "  ~/.platformio/packages/toolchain-xtensa-esp32/bin/xtensa-esp32-elf-addr2line -pfiaC -e "
+              "firmware.elf <addresses>");
 }
 
 // ---- Bluetooth callbacks (run on core 0) ----------------------------------
-static volatile int16_t g_raw_peak = 0;  // before the library's volume stage (diagnostics)
+// Audio arrives twice per packet: raw (before the library's volume stage) and after
+// it. Only one of the two is sent on, depending on the 'volume' setting.
+static volatile bool g_vol_fixed = true;
+static volatile int16_t g_raw_peak = 0;  // what the phone sent (diagnostics)
 static void on_raw_audio(const uint8_t *data, uint32_t len) {
   const int16_t *p = (const int16_t *)data;
   int16_t pk = g_raw_peak;
@@ -55,8 +218,11 @@ static void on_raw_audio(const uint8_t *data, uint32_t len) {
     if (v > pk) pk = v;
   }
   g_raw_peak = pk;
+  if (g_vol_fixed) fm_push_audio(p, len / 4);
 }
-static void on_audio(const uint8_t *data, uint32_t len) { fm_push_audio((const int16_t *)data, len / 4); }
+static void on_audio(const uint8_t *data, uint32_t len) {
+  if (!g_vol_fixed) fm_push_audio((const int16_t *)data, len / 4);
+}
 static void on_rate(uint16_t rate) { fm_set_source_rate(rate); }
 static volatile bool g_stereo_fallback = false;  // set from the BT task, handled by the console
 static void on_conn(esp_a2d_connection_state_t state, void *) {
@@ -67,10 +233,12 @@ static void on_conn(esp_a2d_connection_state_t state, void *) {
   Serial.printf("[bt] %s\n", a2dp.to_str(state));
 }
 
+static void bt_name(char *buf, size_t size, float mhz) { snprintf(buf, size, "%s %.1f", BT_NAME_PREFIX, mhz); }
+
 static void set_stereo_saved(bool on, Print &out) {
   fm_set_stereo(on);
   g_set.stereo = on;
-  save_settings();
+  save_settings();  // the mode switch interrupts the signal anyway
   out.printf("%s: on air %.3f MHz, +/-%.0f kHz deviation\n", on ? "STEREO (experimental)" : "mono",
              fm_on_air_mhz(), fm_deviation_khz());
 }
@@ -81,16 +249,23 @@ static void print_help(Print &out) {
       "commands:\n"
       "  status | s          transmitter / Bluetooth / buffer status\n"
       "  freq <MHz>          set carrier, e.g. 'freq 107.9' (saved)\n"
-      "  stereo on|off       experimental FM stereo (quieter: +/-19 kHz) or mono (saved);\n"
-      "                      BOOT held 1.5 s toggles it too\n"
+      "  stereo on|off       experimental FM stereo (quieter: +/-19 kHz) or mono (saved)\n"
+      "  volume fixed|phone  fixed: ignore the phone's volume slider, set loudness on the radio\n"
+      "                      (less hiss; default). phone: follow the slider (saved)\n"
+      "  agc on|off          automatic level control: lifts quiet tracks up to +12 dB (saved)\n"
+      "  hf on|off           treble limiter: loud cymbals/'s' sounds no longer duck the music (saved)\n"
       "  dev <kHz>           max deviation 5..75 (saved, default 75)\n"
       "  gain <x>            input gain 0..8 (saved, default 1.0)\n"
       "  drive <0..3>        RF pin drive strength (saved, default 3)\n"
-      "  tone [on|off|Hz]    test tone instead of Bluetooth (BOOT short press = 1 kHz);\n"
-      "                      in stereo mode it plays in the LEFT channel only\n"
+      "  tone [on|off|Hz]    test tone instead of Bluetooth; in stereo it plays LEFT only\n"
       "  rf                  on-chip check: carrier frequency + modulation depth\n"
-      "  demod               measure the deviation of whatever is on air (<50 Hz content)\n");
+      "  demod               measure the deviation of whatever is on air (<50 Hz content)\n"
+      "  crash               details of the last recorded crash, if any\n"
+      "BOOT button: 1 press play/pause, 2 next track, 3 previous,\n"
+      "             hold 1 s (LED blinks) test tone, hold 3 s (LED flickers) stereo/mono");
 }
+
+static float db(float x) { return x > 0 ? 20 * log10f(x) : -99.0f; }
 
 static void print_status(Print &out) {
   FmStats s = fm_read_stats();
@@ -104,34 +279,36 @@ static void print_status(Print &out) {
   out.printf("FM %.3f MHz %s, deviation %.0f kHz, gain %.2f, drive %d%s\n", s.carrier_mhz,
              s.stereo ? "STEREO (experimental)" : "mono", fm_deviation_khz(), g_set.gain, g_set.drive,
              fm_tone_on() ? "  [TEST TONE]" : "");
-  out.printf("bluetooth: %s, %s, source %u Hz\n", g_connected ? "connected" : "waiting for a phone",
-                s.playing ? "streaming" : "idle", s.src_rate);
+  out.printf("bluetooth: %s, %s, source %u Hz; phone volume slider %s (BT volume %d/127)\n",
+             g_connected ? "connected" : "waiting for a phone", s.playing ? "streaming" : "idle", s.src_rate,
+             g_set.vol_fixed ? "ignored" : "followed", a2dp.get_volume());
   out.printf("buffer %u samples (%.0f ms), drift trim %+.0f ppm, underruns %u, dropped %u\n", s.fill,
-                s.fill * 1000.0f / s.src_rate, s.trim_ppm, s.underruns, s.overflows);
+             s.fill * 1000.0f / s.src_rate, s.trim_ppm, s.underruns, s.overflows);
   const float raw = g_raw_peak / 32768.0f;
   g_raw_peak = 0;
-  out.printf("level peak %.1f dBFS (phone sent %.1f dBFS, BT volume %d/127), limiter %.1f dB\n",
-                s.peak > 0 ? 20 * log10f(s.peak) : -99.0f, raw > 0 ? 20 * log10f(raw) : -99.0f, a2dp.get_volume(),
-                20 * log10f(s.min_gain));
+  out.printf("level peak %.1f dBFS (phone sent %.1f dBFS); AGC %s %+.1f dB; limiter %.1f dB, treble limiter %s %.1f dB\n",
+             db(s.peak), db(raw), g_set.agc ? "on" : "off", db(s.agc_gain), db(s.min_gain), g_set.hf ? "on" : "off",
+             db(s.min_hf_gain));
   out.printf("memory free %u bytes (lowest since boot %u)\n", (unsigned)esp_get_free_heap_size(),
              (unsigned)esp_get_minimum_free_heap_size());
-  out.printf("modulator %.0f samples/s, work avg %.1f / max %.1f us of %.1f us, write jitter max %.1f us\n",
-                rate, s.work_avg_us, s.work_max_us, 1e6f / (s.stereo ? 114000 : MOD_RATE_HZ), s.lag_max_us);
-  out.printf("late writes >5us %.0f/s, >20us %.1f/s (compensated), write section max %.1f us\n",
-                s.late5 / secs, s.late20 / secs, s.wsec_max_us);
+  out.printf("modulator %.0f samples/s, work avg %.1f / max %.1f us of %.1f us, write jitter max %.1f us\n", rate,
+             s.work_avg_us, s.work_max_us, 1e6f / (s.stereo ? 114000 : MOD_RATE_HZ), s.lag_max_us);
+  out.printf("late writes >5us %.0f/s, >20us %.1f/s (compensated), write section max %.1f us\n", s.late5 / secs,
+             s.late20 / secs, s.wsec_max_us);
   if (s.stereo)
     out.printf("stereo slots skipped %.0f/s (to stay phase-locked), producer underruns %.0f/s, resyncs %u\n",
                s.skips / secs, s.mpx_underruns / secs, s.late);
   else
-    out.printf("byte crossings %.0f/s (uncancelled %.0f/s), resyncs %u\n", s.crossings / secs,
-               s.residuals / secs, s.late);
+    out.printf("byte crossings %.0f/s (uncancelled %.0f/s), resyncs %u\n", s.crossings / secs, s.residuals / secs,
+               s.late);
+  print_restarts(out);
 }
 
 static void rf_check(Print &out) {
   const double nominal = fm_on_air_mhz() * 1e6;
   const double carrier = rf_measure_carrier_hz(1000, nominal);
   out.printf("carrier on GPIO%d: %.4f MHz (expected %.4f MHz, error %+.1f kHz)\n", RF_PIN, carrier / 1e6,
-                nominal / 1e6, (carrier - nominal) / 1e3);
+             nominal / 1e6, (carrier - nominal) / 1e3);
 
   // Modulation check: 10 Hz tone at 80% and a crude FM demodulator (4 ms frequency windows).
   const bool had_tone = fm_tone_on();
@@ -144,8 +321,7 @@ static void rf_check(Print &out) {
   // mono: 80% of full deviation. stereo: the tone is left-only, so the 4 ms windows see
   // only M = L/2, scaled by the 90% audio share of the multiplex.
   const float expect = fm_stereo() ? 0.9f * 0.4f * fm_deviation_khz() : 0.8f * fm_deviation_khz();
-  out.printf("10 Hz test tone: deviation %+.1f / %+.1f kHz (expected +/-%.1f kHz)\n", hi / 1e3, lo / 1e3,
-                expect);
+  out.printf("10 Hz test tone: deviation %+.1f / %+.1f kHz (expected +/-%.1f kHz)\n", hi / 1e3, lo / 1e3, expect);
   const bool ok = fabs(carrier - nominal) < 5e3 && fabsf(hi / 1e3f - expect) < 0.1f * expect &&
                   fabsf(-lo / 1e3f - expect) < 0.1f * expect;
   out.println(ok ? "RF check PASS" : "RF check FAIL");
@@ -163,7 +339,26 @@ static void demod_check(Print &out) {
   const int n = rf_measure_windows(w, 250, 4000, nominal);
   std::sort(w, w + n);
   out.printf("on-air deviation over 1 s: %+.1f / %+.1f kHz (2nd/98th percentile), median %+.1f kHz\n",
-                w[n * 98 / 100] / 1e3, w[n * 2 / 100] / 1e3, w[n / 2] / 1e3);
+             w[n * 98 / 100] / 1e3, w[n * 2 / 100] / 1e3, w[n / 2] / 1e3);
+}
+
+// A whole, finite number ("nan", "inf" and "12abc" are refused).
+static bool parse_num(const char *s, float &v) {
+  if (!s) return false;
+  char *end;
+  v = strtof(s, &end);
+  return end != s && *end == 0 && isfinite(v);
+}
+
+// "on"/"off" style switch; returns false if arg is neither.
+static bool parse_switch(const char *arg, const char *on_word, const char *off_word, bool &v) {
+  if (!arg) return false;
+  String a(arg);
+  a.toLowerCase();
+  if (a == on_word || a == "on" || a == "1") v = true;
+  else if (a == off_word || a == "off" || a == "0") v = false;
+  else return false;
+  return true;
 }
 
 // Runs one command; replies go to `out` (USB serial or the phone).
@@ -173,50 +368,95 @@ static void handle_line(char *line, Print &out) {
   if (!cmd) return;
   String c(cmd);
   c.toLowerCase();
+  float v = 0;
+  bool b = false;
   if (c == "help" || c == "h" || c == "?") {
     print_help(out);
   } else if (c == "status" || c == "s") {
     print_status(out);
-  } else if ((c == "freq" || c == "f") && arg) {
-    const float mhz = atof(arg);
-    const char *why = fm_check_frequency(mhz, g_set.dev_khz);
-    if (why) {
-      out.printf("can't use %.2f MHz: %s\n", mhz, why);
+  } else if (c == "freq" || c == "f") {
+    if (!parse_num(arg, v)) {
+      out.println("usage: freq <MHz>, e.g. 'freq 107.9'");
+    } else if (const char *why = fm_check_frequency(v, g_set.dev_khz)) {
+      out.printf("can't use %.2f MHz: %s\n", v, why);
     } else {
-      fm_set_frequency(mhz);
-      g_set.mhz = mhz;
-      save_settings();
-      out.printf("now on %.3f MHz%s (Bluetooth name updates after a reboot)\n", fm_on_air_mhz(),
-                 fm_stereo() ? " (stereo centre)" : "");
+      fm_set_frequency(v);
+      g_set.mhz = v;
+      save_settings();  // retuning interrupts the signal anyway
+      char name[32];
+      bt_name(name, sizeof name, v);
+      esp_bt_dev_set_device_name(name);
+      out.printf("now on %.3f MHz%s; Bluetooth name \"%s\" (paired phones may show the old name for a while)\n",
+                 fm_on_air_mhz(), fm_stereo() ? " (stereo centre)" : "", name);
     }
-  } else if ((c == "dev" || c == "d") && arg) {
-    const float khz = constrain(atof(arg), 5.0f, 75.0f);
-    if (const char *why = fm_check_frequency(g_set.mhz, khz)) {
-      out.printf("can't use %.0f kHz at %.2f MHz: %s\n", khz, g_set.mhz, why);
+  } else if (c == "dev" || c == "d") {
+    if (!parse_num(arg, v)) {
+      out.println("usage: dev <kHz>, 5..75");
     } else {
-      g_set.dev_khz = khz;
-      fm_set_deviation_khz(khz);
-      save_settings();
-      out.printf("deviation %.0f kHz\n", khz);
+      const float khz = constrain(v, 5.0f, 75.0f);
+      if (const char *why = fm_check_frequency(g_set.mhz, khz)) {
+        out.printf("can't use %.0f kHz at %.2f MHz: %s\n", khz, g_set.mhz, why);
+      } else {
+        g_set.dev_khz = khz;
+        fm_set_deviation_khz(khz);
+        request_save();
+        out.printf("deviation %.0f kHz\n", khz);
+      }
     }
-  } else if ((c == "gain" || c == "g") && arg) {
-    g_set.gain = constrain(atof(arg), 0.0f, 8.0f);
-    fm_set_gain(g_set.gain);
-    save_settings();
-    out.printf("gain %.2f\n", g_set.gain);
-  } else if (c == "drive" && arg) {
-    g_set.drive = constrain(atoi(arg), 0, 3);
-    fm_set_drive(g_set.drive);
-    save_settings();
-    out.printf("drive %d\n", g_set.drive);
+  } else if (c == "gain" || c == "g") {
+    if (!parse_num(arg, v)) {
+      out.println("usage: gain <x>, 0..8");
+    } else {
+      g_set.gain = constrain(v, 0.0f, 8.0f);
+      fm_set_gain(g_set.gain);
+      request_save();
+      out.printf("gain %.2f\n", g_set.gain);
+    }
+  } else if (c == "drive") {
+    if (!parse_num(arg, v)) {
+      out.println("usage: drive <0..3>");
+    } else {
+      g_set.drive = constrain((int)v, 0, 3);
+      fm_set_drive(g_set.drive);
+      request_save();
+      out.printf("drive %d\n", g_set.drive);
+    }
+  } else if (c == "volume" || c == "vol") {
+    if (!parse_switch(arg, "fixed", "phone", b)) {
+      out.printf("phone volume slider is %s; use 'volume fixed' or 'volume phone'\n",
+                 g_set.vol_fixed ? "ignored (fixed)" : "followed (phone)");
+    } else {
+      g_set.vol_fixed = g_vol_fixed = b;
+      request_save();
+      out.println(b ? "volume fixed: full level always, set loudness with the radio's knob"
+                    : "volume phone: the phone's volume slider sets the level (lower = more hiss)");
+    }
+  } else if (c == "agc") {
+    if (!parse_switch(arg, "on", "off", b)) {
+      out.printf("agc is %s; use 'agc on' or 'agc off'\n", g_set.agc ? "on" : "off");
+    } else {
+      g_set.agc = b;
+      fm_set_agc(b);
+      request_save();
+      out.printf("automatic level control %s\n", b ? "on" : "off");
+    }
+  } else if (c == "hf") {
+    if (!parse_switch(arg, "on", "off", b)) {
+      out.printf("treble limiter is %s; use 'hf on' or 'hf off'\n", g_set.hf ? "on" : "off");
+    } else {
+      g_set.hf = b;
+      fm_set_hf_limiter(b);
+      request_save();
+      out.printf("treble limiter %s\n", b ? "on" : "off (whole-signal limiter only, as before)");
+    }
   } else if (c == "tone" || c == "t") {
     String a = arg ? String(arg) : String("on");
     a.toLowerCase();
     if (a == "off" || a == "0") {
       fm_set_tone(0, 0);
     } else {
-      const float hz = atof(arg ? arg : "");  // "tone", "tone on" -> 1 kHz; "tone 440" -> 440 Hz
-      fm_set_tone(hz >= 20 && hz <= 15000 ? hz : 1000, 0.5f);
+      // "tone", "tone on" -> 1 kHz; "tone 440" -> 440 Hz
+      fm_set_tone(parse_num(arg, v) && v >= 20 && v <= 15000 ? v : 1000, 0.5f);
     }
     out.println(fm_tone_on() ? "test tone on (Bluetooth muted)" : "test tone off");
   } else if (c == "stereo" || c == "mono") {
@@ -236,8 +476,45 @@ static void handle_line(char *line, Print &out) {
     rf_check(out);
   } else if (c == "demod") {
     demod_check(out);
+  } else if (c == "crash") {
+    print_crash(out);
   } else {
     out.println("unknown command, type 'help'");
+  }
+}
+
+// ---- BOOT button -------------------------------------------------------------
+static void on_gesture(Gesture g) {
+  switch (g) {
+    case Gesture::Single:
+    case Gesture::Double:
+    case Gesture::Triple:
+      if (!g_connected) {
+        Serial.println("[button] no phone connected");
+      } else if (g == Gesture::Double) {
+        Serial.println("[button] next track");
+        a2dp.next();
+      } else if (g == Gesture::Triple) {
+        Serial.println("[button] previous track");
+        a2dp.previous();
+      } else if (a2dp.get_audio_state() == ESP_A2D_AUDIO_STATE_STARTED) {
+        Serial.println("[button] pause");
+        a2dp.pause();
+      } else {
+        Serial.println("[button] play");
+        a2dp.play();
+      }
+      break;
+    case Gesture::Hold:
+      fm_set_tone(fm_tone_on() ? 0 : 1000, 0.5f);
+      Serial.println(fm_tone_on() ? "[button] test tone on" : "[button] test tone off");
+      break;
+    case Gesture::LongHold:
+      Serial.print("[button] ");
+      set_stereo_saved(!fm_stereo(), Serial);
+      break;
+    default:
+      break;
   }
 }
 
@@ -250,10 +527,18 @@ static void console_task(void *) {
   g_console_ready = true;
   while (!g_rf_ready) vTaskDelay(1);
   rf_meter_begin(RF_PIN);
+
+  // Watchdogs. (1) If the transmitter stops producing samples for 3 s, restart cleanly
+  // (and say why at the next start). (2) If this task itself hangs for 8 s, the task
+  // watchdog restarts the chip and leaves a core dump.
+  esp_task_wdt_init(8, true);
+  esp_task_wdt_add(nullptr);
+  uint32_t last_samples = fm_samples_out(), progress_ms = millis();
+
   char line[64];
   size_t len = 0;
-  bool btn_prev = true;
-  uint32_t btn_ms = 0, blink_ms = 0, reconnect_at = 0;
+  ButtonDecoder btn;
+  uint32_t blink_ms = 0, reconnect_at = 0;
   for (;;) {
     while (Serial.available()) {
       const int ch = Serial.read();
@@ -286,29 +571,40 @@ static void console_task(void *) {
       reconnect_at = 0;
       if (!g_connected) a2dp.reconnect();
     }
-    // BOOT button: short press = 1 kHz test tone on/off, hold 1.5 s = stereo/mono
-    const bool btn = digitalRead(BUTTON_PIN);
-    if (!btn && btn_prev) btn_ms = millis();  // pressed
-    if (btn && !btn_prev) {                   // released
-      const uint32_t held = millis() - btn_ms;
-      if (held >= 1500) {
-        Serial.print("[button] ");
-        set_stereo_saved(!fm_stereo(), Serial);
-      } else if (held >= 30) {
-        fm_set_tone(fm_tone_on() ? 0 : 1000, 0.5f);
-        Serial.println(fm_tone_on() ? "[button] test tone on" : "[button] test tone off");
-      }
-    }
-    btn_prev = btn;
-    // LED: solid = connected, blinking = test tone
-    if (fm_tone_on()) {
-      if (millis() - blink_ms > 250) {
-        blink_ms = millis();
+    const uint32_t now = millis();
+    on_gesture(btn.update(!digitalRead(BUTTON_PIN), now));
+
+    // LED: solid = connected, blinking = test tone. While BOOT is held: off, then
+    // blinking after 1 s (let go: test tone), flickering after 3 s (let go: stereo/mono).
+    const uint32_t held = btn.held_ms(now);
+    if (held >= ButtonDecoder::kLongHoldMs) {
+      digitalWrite(LED_PIN, (now / 60) & 1);
+    } else if (held >= ButtonDecoder::kHoldMs) {
+      digitalWrite(LED_PIN, (now / 250) & 1);
+    } else if (held > 0) {
+      digitalWrite(LED_PIN, LOW);
+    } else if (fm_tone_on()) {
+      if (now - blink_ms > 250) {
+        blink_ms = now;
         digitalWrite(LED_PIN, !digitalRead(LED_PIN));
       }
     } else {
       digitalWrite(LED_PIN, g_connected);
     }
+
+    if (g_save_due && (!fm_playing() || now - g_save_ms > 20000)) save_settings();
+
+    const uint32_t samples = fm_samples_out();
+    if (samples != last_samples) {
+      last_samples = samples;
+      progress_ms = now;
+    } else if (now - progress_ms > 3000) {
+      Serial.println("[watchdog] the transmitter stopped for 3 s -> restarting");
+      prefs.putString("why", "transmitter stalled");
+      Serial.flush();
+      esp_restart();
+    }
+    esp_task_wdt_reset();
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
@@ -320,16 +616,14 @@ void setup() {
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 
   prefs.begin("btfm", false);
-  // (isKey avoids NOT_FOUND error logs on the first boot)
-  g_set.mhz = prefs.isKey("mhz") ? prefs.getFloat("mhz") : FM_DEFAULT_MHZ;
-  g_set.dev_khz = prefs.isKey("dev") ? prefs.getFloat("dev") : MAX_DEV_KHZ_DEFAULT;
-  g_set.gain = prefs.isKey("gain") ? prefs.getFloat("gain") : GAIN_DEFAULT;
-  g_set.drive = prefs.isKey("drive") ? prefs.getInt("drive") : RF_DRIVE_DEFAULT;
-  g_set.stereo = prefs.isKey("stereo") ? prefs.getBool("stereo") : false;
-  if (fm_check_frequency(g_set.mhz, g_set.dev_khz)) g_set.mhz = FM_DEFAULT_MHZ;
+  record_boot();
+  load_settings();
+  g_vol_fixed = g_set.vol_fixed;
+  fm_set_agc(g_set.agc);
+  fm_set_hf_limiter(g_set.hf);
 
   char name[32];
-  snprintf(name, sizeof name, "%s %.1f", BT_NAME_PREFIX, g_set.mhz);
+  bt_name(name, sizeof name, g_set.mhz);
   a2dp.set_stream_reader(on_audio, false);  // we consume PCM ourselves; no I2S
   a2dp.set_raw_stream_reader(on_raw_audio);
   a2dp.set_sample_rate_callback(on_rate);
@@ -343,6 +637,7 @@ void setup() {
 
   Serial.printf("\nBT-FM ready: Bluetooth name \"%s\", carrier %.1f MHz on GPIO%d. Type 'help'.\n", name,
                 fm_frequency_mhz(), RF_PIN);
+  print_restarts(Serial);
 
   // Must be last: the modulator busy-loops on core 1 at high priority, so this
   // (Arduino setup/loop) task never runs again once it starts.

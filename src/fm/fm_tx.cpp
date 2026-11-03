@@ -29,6 +29,7 @@
 
 #include "config.h"
 #include "driver/dac.h"
+#include "dsp.h"
 #include "driver/gpio.h"
 #include "driver/periph_ctrl.h"
 #include "soc/emac_ext_struct.h"
@@ -106,7 +107,9 @@ struct Frame {
 };
 Frame s_ring[RING_SIZE];
 std::atomic<uint32_t> s_wr{0};
-std::atomic<uint32_t> s_rd{0};
+// The reader publishes its position minus one, so the writer never overwrites the
+// oldest frame the cubic interpolator still needs. Starts at "position 0".
+std::atomic<uint32_t> s_rd{0xFFFFFFFFu};
 std::atomic<uint32_t> s_src_rate{44100};
 std::atomic<uint32_t> s_overflows{0};
 std::atomic<uint64_t> s_samples_in{0};
@@ -116,6 +119,8 @@ volatile float s_dev_lsb = MAX_DEV_KHZ_DEFAULT * 1000.0 / LSB_HZ;
 volatile float s_tone_hz = 0;
 volatile float s_tone_level = 0;
 volatile bool s_stereo = false;
+volatile bool s_agc_on = true;
+volatile bool s_hf_on = true;
 
 struct Tuning {
   uint8_t sdm2;
@@ -131,7 +136,7 @@ volatile uint32_t st_late5, st_late20;  // samples whose writes were >5 / >20 us
 volatile uint32_t st_wsec_max;          // longest register-write section (cycles)
 volatile uint32_t st_skips;             // stereo: update slots skipped to stay phase-locked
 volatile uint64_t st_work_sum;
-volatile float st_trim, st_peak, st_min_gain = 1.0f;
+volatile float st_trim, st_peak, st_min_gain = 1.0f, st_min_hf = 1.0f, st_agc = 1.0f;
 volatile uint64_t st_samples_out;
 volatile bool st_playing;
 volatile uint16_t st_on_air_frac;  // centre fraction actually on air (stereo shifts it)
@@ -192,23 +197,44 @@ inline void IRAM_ATTR note_timing(int32_t lag, uint32_t work, uint32_t cpu_mhz) 
   st_samples_out = st_samples_out + 1;
 }
 
-// ---- Bluetooth ring reader with drift-tracking resampler (shared by both modes) ----
+// ---- Bluetooth ring reader with clock-drift tracking (shared by both modes) ----
+// The phone's and the ESP32's crystals differ by some ppm, so the buffer slowly fills
+// or drains. A slow control loop on the buffer fill corrects for it:
+//  - "direct" (mono, phone at 44.1 kHz): samples are taken 1:1 and the *modulator*
+//    speeds up or slows down by `trim` instead. No interpolation at all, so the
+//    audio stays bit-exact. (The old linear interpolation swept its fraction from 0
+//    to 1 about once a second and dulled the treble by up to 6 dB at 15 kHz.)
+//  - otherwise (48 kHz phones, and stereo's 38 kHz rate): 4-point cubic resampling.
+// It also applies the input gain and the automatic level control.
 struct Reader {
   uint32_t rd;
   float pos = 0, trim = 0, fill_avg = 0, step = 1, inv_rate = 1;
+  uint32_t out_rate = MOD_RATE_HZ;
   bool waiting = true;
+  bool can_retime = false;  // caller can follow `trim` with its output clock
+  bool direct = false;      // taking samples 1:1 right now (caller follows `trim`)
   uint32_t ctl = 0;
+  dsp::Agc agc;
 
-  void begin(uint32_t out_rate) {
-    rd = s_rd.load(std::memory_order_relaxed);
-    inv_rate = 1.0f / out_rate;
+  void begin(uint32_t rate, bool retime) {
+    rd = s_rd.load(std::memory_order_relaxed) + 1;
+    out_rate = rate;
+    inv_rate = 1.0f / rate;
+    can_retime = retime;
     trim = 0;
-    step = s_src_rate.load() * inv_rate;
+    set_step();
     waiting = true;
+    agc.init(rate);
   }
+  void IRAM_ATTR set_step() {
+    const uint32_t src = s_src_rate.load(std::memory_order_relaxed);
+    direct = can_retime && src == out_rate;
+    step = direct ? 1.0f : src * inv_rate * (1.0f + trim);
+  }
+  inline void IRAM_ATTR publish() { s_rd.store(rd - 1, std::memory_order_release); }
   void drain() {  // while a test tone plays: keep the ring empty, re-buffer afterwards
     rd = s_wr.load(std::memory_order_acquire);
-    s_rd.store(rd, std::memory_order_release);
+    publish();
     waiting = true;
     st_playing = false;
   }
@@ -225,7 +251,7 @@ struct Reader {
       waiting = true;
       st_underruns = st_underruns + 1;
       trim = 0;  // the fill estimate is meaningless while empty; restart drift tracking
-      step = s_src_rate.load(std::memory_order_relaxed) * inv_rate;
+      set_step();
       st_trim = 0;
     }
     st_playing = !waiting;
@@ -233,23 +259,37 @@ struct Reader {
       st_fill = avail;
       return false;
     }
-    const Frame a = s_ring[rd & RING_MASK], b = s_ring[(rd + 1) & RING_MASK];
     const float g = gain * (1.0f / 32768.0f);
-    l = (a.l + (b.l - a.l) * pos) * g;
-    r = (a.r + (b.r - a.r) * pos) * g;
-    pos += step;
-    while (pos >= 1.0f) {
-      pos -= 1.0f;
+    if (direct) {
+      const Frame a = s_ring[rd & RING_MASK];
+      l = a.l * g;
+      r = a.r * g;
       rd++;
+    } else {
+      const Frame a = s_ring[(rd - 1) & RING_MASK], b = s_ring[rd & RING_MASK], c = s_ring[(rd + 1) & RING_MASK],
+                  d = s_ring[(rd + 2) & RING_MASK];
+      l = dsp::cubic(a.l, b.l, c.l, d.l, pos) * g;
+      r = dsp::cubic(a.r, b.r, c.r, d.r, pos) * g;
+      pos += step;
+      while (pos >= 1.0f) {
+        pos -= 1.0f;
+        rd++;
+      }
     }
-    s_rd.store(rd, std::memory_order_release);
+    publish();
+    if (s_agc_on) {
+      const float k = agc.process(0.5f * (l * l + r * r));
+      l *= k;
+      r *= k;
+      st_agc = k;
+    }
     // slow P-control of the buffer fill absorbs the BT-vs-ESP32 clock drift
     fill_avg += 0.01f * ((float)avail - fill_avg);
     if (++ctl >= 256) {
       ctl = 0;
       const float t = TRIM_KP * (fill_avg - RING_TARGET) / RING_TARGET;
       trim = t > TRIM_MAX ? TRIM_MAX : (t < -TRIM_MAX ? -TRIM_MAX : t);
-      step = (s_src_rate.load(std::memory_order_relaxed) * inv_rate) * (1.0f + trim);
+      set_step();
       st_trim = trim;
       st_fill = avail;
     }
@@ -315,8 +355,6 @@ inline int IRAM_ATTR plan_transition(uint16_t cur, uint16_t q, Plan &p) {
 void IRAM_ATTR run_mono() {
   const uint32_t cpu_hz = getCpuFrequencyMhz() * 1000000u;
   const uint32_t cpu_mhz = cpu_hz / 1000000u;
-  const float preemph_a = PREEMPH_US * 1e-6f * MOD_RATE_HZ;
-  const float release = expf(-1.0f / (0.05f * MOD_RATE_HZ));  // limiter release ~50 ms
   const float inv_cyc_per_sample = (float)MOD_RATE_HZ / cpu_hz;
   const int32_t w_cycles = (int32_t)(W_US * cpu_hz / 1e6f);
 
@@ -325,26 +363,31 @@ void IRAM_ATTR run_mono() {
   uint16_t cur = g_reg;
   float e_acc = 0;  // accumulated (actual - ideal) area, LSB * samples
   Reader rdr;
-  rdr.begin(MOD_RATE_HZ);
-  float prev_in = 0, env = 0, tone_phase = 0;
+  rdr.begin(MOD_RATE_HZ, true);
+  dsp::Emphasis<1> emph;
+  emph.init(MOD_RATE_HZ, PREEMPH_US, LIMIT_THRESHOLD);
+  float tone_phase = 0;
   float z[2][2] = {{0, 0}, {0, 0}};
   Plan plan = {0, {0, 0, 0}, {0, 0, 0}, {0, 0}, 0, 0};
   uint8_t dac_val = 128;
 
-  uint64_t n = 0;
-  uint32_t t0 = xthal_get_ccount();
+  // Sample clock: period in 1/65536 CPU cycles, so it can follow the phone's clock
+  // (Reader "direct" mode) by a few ppm without any drift of its own.
+  const float nominal_period = (float)cpu_hz / MOD_RATE_HZ;
+  uint32_t period_q16 = (uint32_t)(nominal_period * 65536.0f);
+  float applied_trim = 0;
+  uint32_t target = xthal_get_ccount(), frac_acc = 0;
 
   while (!should_leave(false)) {
     // ---- 1. wait for this sample's slot, then commit the planned writes ----
-    const uint32_t target = t0 + (uint32_t)((n * (uint64_t)cpu_hz) / MOD_RATE_HZ);
     int32_t lag;
     while ((lag = (int32_t)(xthal_get_ccount() - target)) < 0) {
     }
     bool resynced = false;
     if (lag > (int32_t)(10 * (cpu_hz / MOD_RATE_HZ))) {  // e.g. stalled by a flash write
       st_late = st_late + 1;
-      t0 = xthal_get_ccount();
-      n = 0;
+      target = xthal_get_ccount();
+      frac_acc = 0;
       resynced = true;
     }
     const uint32_t t_start = xthal_get_ccount();
@@ -391,16 +434,11 @@ void IRAM_ATTR run_mono() {
     const float mag_in = fabsf(in);
     if (mag_in > st_peak) st_peak = mag_in;
 
-    // ---- 3. pre-emphasis, limiter, 15 kHz low-pass ----
-    float y = (1.0f + preemph_a) * in - preemph_a * prev_in;
-    prev_in = in;
-    const float mag = fabsf(y);
-    env = mag > env ? mag : env * release;
-    if (env > LIMIT_THRESHOLD) {
-      const float g = LIMIT_THRESHOLD / env;
-      y *= g;
-      if (g < st_min_gain) st_min_gain = g;
-    }
+    // ---- 3. pre-emphasis, limiters, 15 kHz low-pass ----
+    float y = in;
+    emph.process(&y, s_hf_on);
+    if (emph.gain < st_min_gain) st_min_gain = emph.gain;
+    if (emph.hf_gain < st_min_hf) st_min_hf = emph.hf_gain;
     for (int s = 0; s < 2; s++) {  // transposed direct form II
       const float *c = LPF_SOS[s];
       const float out = c[0] * y + z[s][0];
@@ -414,7 +452,10 @@ void IRAM_ATTR run_mono() {
     // ---- 4. quantize with error feedback, plan the register writes ----
     const float x = center + y * s_dev_lsb;
     int q = (int)(x - e_acc + 0.5f);  // x is always positive (frac ~ 52429 +/- 600)
-    q = q < 0 ? 0 : (q > 65535 ? 65535 : q);
+    // Hard limit: whatever happens upstream, never leave the channel. (tuning_for()
+    // guarantees centre +/- this stays inside the register and inside the band.)
+    const int lim = (int)s_dev_lsb + FRAC_MARGIN;
+    q = q < (int)center - lim ? (int)center - lim : (q > (int)center + lim ? (int)center + lim : q);
     const int resid = plan_transition(cur, (uint16_t)q, plan);
     if (plan.n == 3) st_crossings = st_crossings + 1;
     if (resid != 0) st_residuals = st_residuals + 1;
@@ -423,7 +464,16 @@ void IRAM_ATTR run_mono() {
     cur = (uint16_t)q;
 
     note_timing(lag, xthal_get_ccount() - t_start, cpu_mhz);
-    n++;
+
+    // ---- 5. next slot; in direct mode the rate follows the phone's clock ----
+    const float want_trim = rdr.direct ? rdr.trim : 0.0f;
+    if (want_trim != applied_trim) {  // changes at most every 256 samples
+      applied_trim = want_trim;
+      period_q16 = (uint32_t)(nominal_period / (1.0f + want_trim) * 65536.0f);
+    }
+    frac_acc += period_q16;
+    target += frac_acc >> 16;
+    frac_acc &= 0xFFFF;
   }
 }
 
@@ -448,9 +498,8 @@ volatile uint32_t st_mpx_underruns;
 
 // Producer DSP state and one slot of output.
 struct StereoDsp {
-  float preemph_a = PREEMPH_US * 1e-6f * ST_AUDIO;
-  float release = expf(-1.0f / (0.05f * ST_AUDIO));
-  float prev_l = 0, prev_r = 0, env = 0, tone_phase = 0;
+  dsp::Emphasis<2> emph;  // stereo-linked: the same gains on both sides keep the image stable
+  float tone_phase = 0;
   float zl[3][2] = {}, zr[3][2] = {};
   // newest-first history of M and S at 38 kHz, stored twice so a window never wraps
   float hm[2 * ST_PHASE_TAPS] = {}, hs[2 * ST_PHASE_TAPS] = {};
@@ -459,6 +508,8 @@ struct StereoDsp {
   Reader rdr;
 
   bool active = false;  // false = nothing to send: hold the carrier still (no bus writes)
+
+  StereoDsp() { emph.init(ST_AUDIO, PREEMPH_US, LIMIT_THRESHOLD); }
 
   void audio_frame() {
     float l = 0, r = 0;
@@ -474,19 +525,11 @@ struct StereoDsp {
     }
     const float pk = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
     if (pk > st_peak) st_peak = pk;
-    float yl = (1.0f + preemph_a) * l - preemph_a * prev_l;  // pre-emphasis per channel
-    float yr = (1.0f + preemph_a) * r - preemph_a * prev_r;
-    prev_l = l;
-    prev_r = r;
-    // stereo-linked limiter (same gain both sides keeps the image stable)
-    const float mag = fabsf(yl) > fabsf(yr) ? fabsf(yl) : fabsf(yr);
-    env = mag > env ? mag : env * release;
-    if (env > LIMIT_THRESHOLD) {
-      const float g = LIMIT_THRESHOLD / env;
-      yl *= g;
-      yr *= g;
-      if (g < st_min_gain) st_min_gain = g;
-    }
+    float lr[2] = {l, r};
+    emph.process(lr, s_hf_on);
+    if (emph.gain < st_min_gain) st_min_gain = emph.gain;
+    if (emph.hf_gain < st_min_hf) st_min_hf = emph.hf_gain;
+    float yl = lr[0], yr = lr[1];
     for (int s = 0; s < 3; s++) {
       const float *c = ST_LPF[s];
       float o = c[0] * yl + zl[s][0];
@@ -543,7 +586,7 @@ void stereo_producer_task(void *) {
       epoch = e;
       delete dsp;
       dsp = new StereoDsp();
-      dsp->rdr.begin(ST_AUDIO);
+      dsp->rdr.begin(ST_AUDIO, false);  // the pilot fixes this clock: resample instead
       k = 0;
       s_mpx_wr.store(0, std::memory_order_release);
       s_mpx_ready.store(true, std::memory_order_release);
@@ -653,7 +696,17 @@ void IRAM_ATTR modulator_task(void *) {
 }  // namespace
 
 const char *fm_check_frequency(float mhz, float dev_khz) {
-  if (!(mhz >= FM_MIN_MHZ && mhz <= FM_MAX_MHZ)) return "outside 87.5-108.0 MHz";
+  if (!isfinite(mhz) || !isfinite(dev_khz)) return "not a number";
+  // The whole signal must stay inside 87.5-108.0 MHz (above 108.0 is aircraft radio
+  // navigation). Margin: the deviation, or in stereo the centre's shift to its 39 kHz
+  // grid plus +/-19 kHz (~40 kHz), whichever is larger.
+  const float edge = (dev_khz > 40.0f ? dev_khz : 40.0f) / 1000.0f;
+  if (!(mhz - edge >= FM_MIN_MHZ && mhz + edge <= FM_MAX_MHZ)) {
+    static char why[96];
+    snprintf(why, sizeof why, "the signal would spill outside the band; usable at this deviation: %.2f-%.2f MHz",
+             FM_MIN_MHZ + edge, FM_MAX_MHZ - edge);
+    return why;
+  }
   Tuning t;
   if (!tuning_for(mhz, dev_khz, t))
     return "too close to 90.0/100.0 MHz (the PLL fraction would wrap during modulation)";
@@ -742,12 +795,27 @@ bool fm_stereo() { return s_stereo; }
 float fm_deviation_khz() { return s_stereo ? ST_DEV_LSB * LSB_HZ / 1000.0 : s_dev_lsb * LSB_HZ / 1000.0; }
 
 void fm_set_deviation_khz(float khz) {
+  if (!isfinite(khz)) khz = MAX_DEV_KHZ_DEFAULT;
   if (khz < 5) khz = 5;
   if (khz > 75) khz = 75;
   s_dev_lsb = khz * 1000.0 / LSB_HZ;
 }
 
-void fm_set_gain(float gain) { s_gain = gain < 0 ? 0 : (gain > 8 ? 8 : gain); }
+void fm_set_gain(float gain) {
+  if (!isfinite(gain)) gain = GAIN_DEFAULT;
+  s_gain = gain < 0 ? 0 : (gain > 8 ? 8 : gain);
+}
+
+void fm_set_agc(bool on) {
+  s_agc_on = on;
+  if (!on) st_agc = 1.0f;
+}
+
+void fm_set_hf_limiter(bool on) { s_hf_on = on; }
+
+bool fm_playing() { return st_playing; }
+
+uint32_t fm_samples_out() { return (uint32_t)st_samples_out; }
 
 void fm_set_drive(int drive) {
   if (drive < 0) drive = 0;
@@ -791,6 +859,9 @@ FmStats fm_read_stats() {
   st_peak = 0;
   s.min_gain = st_min_gain;
   st_min_gain = 1.0f;
+  s.min_hf_gain = st_min_hf;
+  st_min_hf = 1.0f;
+  s.agc_gain = s_agc_on ? st_agc : 1.0f;
   s.crossings = st_crossings;
   st_crossings = 0;
   s.residuals = st_residuals;
