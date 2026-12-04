@@ -1,3 +1,7 @@
 .pio/
 .vscode/
 .remember/
+android/local.properties
+android/BT-FM.apk
+.DS_Store
+__pycache__/

@@ -78,11 +78,11 @@ compact `j` command (one JSON line) 4 times a second while open, and closes the 
 20 s after it goes to the background. Android 8+; iPhones don't allow classic Bluetooth
 serial.
 
-Build and install (JDK 17 and the Android SDK; this machine has them in `~/Android`):
+Build and install (requires JDK 17 and the Android SDK):
 
-```
+```bash
 cd android
-JAVA_HOME=~/Android/jdk-17 ANDROID_HOME=~/Android/Sdk ./gradlew assembleRelease
+JAVA_HOME=/path/to/jdk-17 ANDROID_HOME=/path/to/android-sdk ./gradlew assembleRelease
 adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
@@ -274,3 +274,8 @@ oscillator will drift with temperature, so expect to retune now and then.
   is cut while music plays is lost.
 - The console has no password: anyone who can pair (no PIN, like commercial car
   transmitters) can also send commands.
+
+## License
+
+MIT License — see [LICENSE](LICENSE). The bundled Barlow font in `android/` is
+licensed under the SIL Open Font License ([android/FONT-LICENSE-Barlow.txt](android/FONT-LICENSE-Barlow.txt)).
